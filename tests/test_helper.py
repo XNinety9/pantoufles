@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import sys
+import time
 import subprocess
 import tempfile
 import textwrap
@@ -41,8 +42,21 @@ def out(name):
     p = os.path.join(d, name)
     if os.path.exists(p): sys.stdout.write(open(p).read())
 cmd = args[0] if args else ""
-if cmd == "status": out("status")
-elif cmd == "diff": out("diff")
+if cmd == "status":
+    flood = int(os.environ.get("STUB_STDERR_MB", "0"))
+    for _ in range(flood):
+        sys.stderr.write("e" * (1 << 20))
+    sys.stderr.flush()
+    out("status")
+elif cmd == "diff":
+    gen = os.environ.get("STUB_DIFF_LINES")
+    if gen:
+        n = int(gen)
+        for path in os.environ["STUB_DIFF_FILES"].split(","):
+            sys.stdout.write("diff --git a/%s b/%s\\n--- a/%s\\n+++ b/%s\\n@@ -1 +1,%d @@\\n" % (path, path, path, path, n))
+            sys.stdout.write("+%s\\n" % ("x" * 60) * n)
+    else:
+        out("diff")
 elif cmd == "source-path": print(os.path.join(d, "src"))
 elif cmd == "managed":
     if "--include=templates" in args: print(".zshrc")
@@ -64,7 +78,9 @@ elif cmd in ("apply", "re-add", "forget"): pass
 """
 
 
-class HelperTest(unittest.TestCase):
+class StubCase(unittest.TestCase):
+    """A temp HOME with a fake chezmoi on CHEZMOI_PANEL_BIN; no tests here."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = os.path.join(self.tmp.name, "home")
@@ -109,6 +125,14 @@ class HelperTest(unittest.TestCase):
             os.chmod(path, 0o755)
         return bindir
 
+    def calls(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+
+class HelperTest(StubCase):
     # ---- merge / edit in a terminal
 
     def test_merge_shims_vimdiff_with_nvim_when_missing(self):
@@ -144,11 +168,6 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("edit -- %s/.zshrc" % self.home, self.calls())
 
-    def calls(self):
-        if not os.path.exists(self.log):
-            return []
-        with open(self.log) as f:
-            return f.read().splitlines()
 
     def test_snapshot_shapes_files_and_git(self):
         d = self.run_helper("snapshot")
@@ -211,6 +230,161 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(len(commit), 1)
         self.assertRegex(commit[0], r"Update dot_zshrc")
         self.assertIn("git -- push", calls)
+
+
+class BudgetTest(StubCase):
+    """Memory: captures, diff shaping and the snapshot are all bounded."""
+
+    def write_status(self, paths):
+        with open(os.path.join(self.stub_dir, "status"), "w") as f:
+            f.write("".join("MM %s\n" % p for p in paths))
+
+    def test_large_diff_keeps_only_the_shown_rows(self):
+        self.write_status([".config/app.conf"])
+        d = self.run_helper("snapshot", "400", STUB_DIFF_LINES="50000", STUB_DIFF_FILES=".config/app.conf")
+        f = d["files"][0]
+        self.assertEqual(len(f["diff"]), 400)
+        self.assertTrue(f["truncated"])
+        self.assertEqual(f["added"], 50000)
+        self.assertEqual(f["hiddenLines"], 50001 - 400)
+        self.assertFalse(f["cut"])
+
+    def test_diff_capture_stops_at_its_limit(self):
+        # ~9 MiB of diff for the first file; the second never gets read.
+        self.write_status([".a", ".b"])
+        start = time.monotonic()
+        p = self.run_helper("snapshot", raw=True, STUB_DIFF_LINES="150000", STUB_DIFF_FILES=".a,.b")
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertLess(len(p.stdout.encode()), 3 << 20)
+        files = {f["path"]: f for f in json.loads(p.stdout)["files"]}
+        self.assertTrue(files[".a"]["cut"])
+        self.assertTrue(files[".b"]["cut"])
+        self.assertEqual(files[".b"]["diff"], [])
+
+    def test_total_row_budget_across_files(self):
+        paths = [".f%02d" % i for i in range(20)]
+        self.write_status(paths)
+        d = self.run_helper("snapshot", "400", STUB_DIFF_LINES="500", STUB_DIFF_FILES=",".join(paths))
+        self.assertLessEqual(sum(len(f["diff"]) for f in d["files"]), 4000)
+        self.assertTrue(all(f["truncated"] for f in d["files"]))
+
+    def test_stderr_flood_neither_blocks_nor_grows(self):
+        d = self.run_helper("snapshot", STUB_STDERR_MB="5")
+        self.assertTrue(d["ok"])
+        self.assertEqual(len(d["files"]), 3)
+
+    def test_fit_output_drops_largest_diffs(self):
+        helper = load_helper()
+        row = {"t": "a", "s": "x" * 400}
+        result = {"files": [dict(helper.empty_shape(), path="f%d" % i, diff=[row] * 1000) for i in range(10)]}
+        data = helper.fit_output(result, limit=1 << 20)
+        self.assertLessEqual(len(data.encode()), 1 << 20)
+        self.assertTrue(any(f["cut"] for f in json.loads(data)["files"]))
+
+
+class BackupSafetyTest(StubCase):
+    """Backups hold private dotfiles: private tree, no symlinks, ours only."""
+
+    def state(self, *parts):
+        return os.path.join(self.home, ".local", "state", *parts)
+
+    def outside(self):
+        d = os.path.join(self.tmp.name, "outside")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def assert_refused(self, r):
+        self.assertFalse(r["ok"], r)
+        self.assertFalse(any(c.startswith("apply") for c in self.calls()), "applied without a backup")
+
+    def test_backup_tree_and_files_are_private(self):
+        self.assertTrue(self.run_helper("apply", ".config/app.conf")["ok"])
+        for d in [self.state("x99.pantoufles"), self.state("x99.pantoufles", "backups")]:
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700, d)
+        (stamp,) = os.listdir(self.state("x99.pantoufles", "backups"))
+        root = self.state("x99.pantoufles", "backups", stamp)
+        self.assertEqual(stat.S_IMODE(os.stat(root).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(root, ".config")).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(root, ".config", "app.conf")).st_mode), 0o600)
+
+    def test_existing_loose_dirs_are_tightened(self):
+        os.makedirs(self.state("x99.pantoufles", "backups"))
+        os.chmod(self.state("x99.pantoufles"), 0o755)
+        os.chmod(self.state("x99.pantoufles", "backups"), 0o777)
+        self.assertTrue(self.run_helper("apply", ".config/app.conf")["ok"])
+        self.assertEqual(stat.S_IMODE(os.stat(self.state("x99.pantoufles")).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(self.state("x99.pantoufles", "backups")).st_mode), 0o700)
+
+    def test_refuses_symlinked_state_dir(self):
+        os.makedirs(self.state())
+        os.symlink(self.outside(), self.state("x99.pantoufles"))
+        self.assert_refused(self.run_helper("apply", ".config/app.conf"))
+        self.assertEqual(os.listdir(self.outside()), [])
+
+    def test_refuses_symlinked_backups_dir(self):
+        os.makedirs(self.state("x99.pantoufles"))
+        os.symlink(self.outside(), self.state("x99.pantoufles", "backups"))
+        self.assert_refused(self.run_helper("apply", ".config/app.conf"))
+        self.assertEqual(os.listdir(self.outside()), [])
+
+    def test_refuses_a_state_base_others_can_write(self):
+        os.makedirs(self.state())
+        os.chmod(self.state(), 0o777)
+        self.assert_refused(self.run_helper("apply", ".config/app.conf"))
+
+    def test_symlinked_dotfile_is_backed_up_as_a_link(self):
+        target = os.path.join(self.outside(), "secret")
+        with open(target, "w") as f:
+            f.write("not copied")
+        os.remove(os.path.join(self.home, ".config", "app.conf"))
+        os.symlink(target, os.path.join(self.home, ".config", "app.conf"))
+        self.assertTrue(self.run_helper("apply", ".config/app.conf")["ok"])
+        (stamp,) = os.listdir(self.state("x99.pantoufles", "backups"))
+        saved = self.state("x99.pantoufles", "backups", stamp, ".config", "app.conf")
+        self.assertTrue(os.path.islink(saved))
+        self.assertEqual(os.readlink(saved), target)
+
+    def test_prune_keeps_twenty_and_never_follows_links(self):
+        backups = self.state("x99.pantoufles", "backups")
+        os.makedirs(backups)
+        for i in range(25):
+            os.mkdir(os.path.join(backups, "20200101-0000%02d-000000" % i))
+        keep = os.path.join(self.outside(), "keep")
+        with open(keep, "w") as f:
+            f.write("x")
+        os.symlink(self.outside(), os.path.join(backups, "19990101-000000-000000"))
+        self.assertTrue(self.run_helper("apply", ".config/app.conf")["ok"])
+        real = [n for n in os.listdir(backups) if not os.path.islink(os.path.join(backups, n))]
+        self.assertEqual(len(real), 20)
+        self.assertTrue(os.path.exists(keep))
+
+    def test_open_backups_creates_the_private_tree(self):
+        bindir = self.isolated_path()
+        marker = os.path.join(self.tmp.name, "opened")
+        fake = os.path.join(bindir, "uwsm-app")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho "$@" > %s\n' % marker)
+        os.chmod(fake, 0o755)
+        r = self.run_helper("open-backups", PATH=bindir)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(stat.S_IMODE(os.stat(self.state("x99.pantoufles", "backups")).st_mode), 0o700)
+        for _ in range(50):
+            if os.path.exists(marker):
+                break
+            time.sleep(0.1)
+        with open(marker) as f:
+            self.assertIn("xdg-open %s" % self.state("x99.pantoufles", "backups"), f.read())
+
+
+def load_helper():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("pantoufles_helper", HELPER)
+    spec = importlib.util.spec_from_loader("pantoufles_helper", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
 
 
 class QmlPlainTextTest(unittest.TestCase):

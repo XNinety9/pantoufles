@@ -60,6 +60,7 @@
   "diff.binary": "Binary file — no text diff.",
   "diff.script": "A script chezmoi would run.",
   "diff.none": "No content difference (permissions or state only).",
+  "diff.cut": "Diff too large to show here in full — use Merge to see it.",
   "diff.hidden": { "one": "%1 more line not shown — use Merge to see everything", "other": "%1 more lines not shown — use Merge to see everything" },
 
   "hint.script": "Scripts only run with Apply all.",

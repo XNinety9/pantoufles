@@ -105,11 +105,9 @@ Item {
   function merge(path) { openTerminal("org.omarchy.pantoufles-merge", ["python3", "-I", helper, "term", "merge", String(path)]) }
   function editSource(path) { openTerminal("org.omarchy.pantoufles-edit", ["python3", "-I", helper, "term", "edit", String(path)]) }
   function openLazygit() { if (sourceDir !== "") openTerminal("org.omarchy.lazygit", ["lazygit", "-p", sourceDir]) }
-  function openBackups() {
-    if (backupDir === "") return
-    Quickshell.execDetached(["mkdir", "-p", backupDir])
-    Quickshell.execDetached(["uwsm-app", "--", "xdg-open", backupDir])
-  }
+  // The helper creates the backup tree privately (0700, no symlinks) before
+  // opening it, instead of a plain mkdir -p with default permissions.
+  function openBackups() { Quickshell.execDetached(["python3", "-I", helper, "open-backups"]) }
 
   Timer {
     interval: root.refreshIntervalSec * 1000

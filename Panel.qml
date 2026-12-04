@@ -831,7 +831,7 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            visible: row.file && (row.file.binary || row.file.diff.length === 0)
+            visible: !!row.file && !row.file.cut && (row.file.binary || row.file.diff.length === 0)
             width: parent.width
             padding: Style.space(6)
             text: row.file && row.file.binary ? strings.t("diff.binary")
@@ -887,7 +887,7 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            visible: row.file && row.file.truncated
+            visible: !!row.file && row.file.truncated && row.file.hiddenLines > 0
             width: parent.width
             padding: Style.space(6)
             text: strings.tn("diff.hidden", row.file ? row.file.hiddenLines : 0).arg(Commons.I18n.formatNumber(row.file ? row.file.hiddenLines : 0))
@@ -895,6 +895,20 @@ Panel {
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             font.italic: true
+          }
+
+          // The whole diff was too large to read in full (memory budget).
+          Text {
+            textFormat: Text.PlainText
+            visible: !!row.file && row.file.cut === true
+            width: parent.width
+            padding: Style.space(6)
+            text: strings.t("diff.cut")
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.italic: true
+            wrapMode: Text.WordWrap
           }
         }
       }

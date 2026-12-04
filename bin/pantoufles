@@ -14,28 +14,45 @@ never builds a shell command. Paths coming from the panel are checked against
   pantoufles pull                      git pull --rebase --autostash in the source
   pantoufles commit-push [message]     git add -A, commit, push the source
   pantoufles term merge|edit <target>  interactive chezmoi merge/edit (in a terminal)
+  pantoufles open-backups              create the private backup tree and open it
 
 Actions print one JSON line: {"ok": bool, "message": str}.
 """
 
 import datetime
+import io
 import json
 import os
+import re
+import selectors
 import shutil
+import stat
 import subprocess
 import sys
+import time
 
+PLUGIN_ID = "x99.pantoufles"
 HOME = os.path.expanduser("~")
-STATE_DIR = os.path.join(
-    os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
-    "x99.pantoufles",
-)
+STATE_BASE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+STATE_DIR = os.path.join(STATE_BASE, PLUGIN_ID)
 BACKUP_DIR = os.path.join(STATE_DIR, "backups")
+SHIM_DIR = os.path.join(STATE_DIR, "shims")
 BACKUP_KEEP = 20
+STAMP_RE = re.compile(r"^\d{8}-\d{6}-\d{6}$")
 
 MAX_FILES = 300
+MAX_PATH_CHARS = 1024
 MAX_LINE_CHARS = 400
 DEFAULT_MAX_DIFF_LINES = 400
+
+# Memory budget. Every child process stream is capped while it is read (the
+# process is stopped once stdout passes its cap), the diff is shaped as a
+# stream, and the snapshot as a whole has a row and a byte ceiling.
+STDOUT_LIMIT = 1 << 20          # 1 MiB for status, managed, git status…
+STDERR_LIMIT = 64 << 10         # 64 KiB, only the tail of an error is shown
+DIFF_CAPTURE_LIMIT = 4 << 20    # 4 MiB of raw `chezmoi diff`
+TOTAL_DIFF_ROWS = 4000          # rows across all files in one snapshot
+MAX_OUTPUT_BYTES = 3 << 20      # serialized snapshot ceiling
 
 CHEZMOI = os.environ.get("CHEZMOI_PANEL_BIN", "chezmoi")
 
@@ -50,23 +67,60 @@ def env():
     return e
 
 
-def run(args, timeout=60):
+def capture(args, timeout=60, limit=STDOUT_LIMIT, err_limit=STDERR_LIMIT):
+    """Run a command with both output streams bounded while they are read.
+
+    Returns (code, stdout, stderr, truncated). Once stdout passes `limit`
+    the process is killed and `truncated` is True; stdout then ends at the
+    last complete line. stderr beyond `err_limit` is read and discarded so
+    the child never blocks on a full pipe.
+    """
     try:
-        p = subprocess.run(
-            args,
-            cwd=HOME,
-            env=env(),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout,
-        )
-        return p.returncode, p.stdout, p.stderr
+        p = subprocess.Popen(args, cwd=HOME, env=env(), stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except FileNotFoundError:
-        return 127, "", "%s: command not found" % args[0]
-    except subprocess.TimeoutExpired:
-        return 124, "", "%s timed out after %ss" % (" ".join(args[:3]), timeout)
+        return 127, "", "%s: command not found" % args[0], False
+    out_fd, err_fd = p.stdout.fileno(), p.stderr.fileno()
+    caps = {out_fd: limit, err_fd: err_limit}
+    bufs = {out_fd: bytearray(), err_fd: bytearray()}
+    truncated = timed_out = False
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as sel:
+        sel.register(p.stdout, selectors.EVENT_READ)
+        sel.register(p.stderr, selectors.EVENT_READ)
+        while sel.get_map() and not truncated:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            for key, _ in sel.select(remaining):
+                fd = key.fileobj.fileno()
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                room = caps[fd] - len(bufs[fd])
+                if room > 0:
+                    bufs[fd] += chunk[:room]
+                if len(chunk) > room and fd == out_fd:
+                    truncated = True
+                    break
+    if truncated or timed_out:
+        p.kill()
+    p.stdout.close()
+    p.stderr.close()
+    code = p.wait()
+    out = bufs[out_fd].decode("utf-8", "replace")
+    err = bufs[err_fd].decode("utf-8", "replace")
+    if truncated:
+        out = out[: out.rfind("\n") + 1]
+    if timed_out:
+        return 124, out, "%s timed out after %ss" % (" ".join(args[:3]), timeout), truncated
+    return code, out, err, truncated
+
+
+def run(args, timeout=60, limit=STDOUT_LIMIT):
+    return capture(args, timeout=timeout, limit=limit)[:3]
 
 
 def cz(*args, timeout=60):
@@ -116,62 +170,77 @@ def kind_for(apply_code, local_code):
     }.get(apply_code, "drift" if local_code != " " else "modified")
 
 
-def split_diff(text):
-    """Split a git-style multi-file diff into {path: [lines]}."""
-    out = {}
-    current = None
-    for line in text.splitlines():
-        if line.startswith("diff --git "):
-            rest = line[len("diff --git "):]
-            # "a/<p> b/<p>" with identical paths on both sides.
-            half = len(rest) // 2
-            path = rest[2:half] if rest[half] == " " else rest.split(" b/", 1)[0][2:]
-            current = path
-            out.setdefault(current, [])
-            continue
-        if current is not None:
-            out[current].append(line)
-    return out
+def diff_path(header):
+    """Target path from a "diff --git a/<p> b/<p>" header."""
+    rest = header[len("diff --git "):]
+    half = len(rest) // 2
+    return rest[2:half] if len(rest) > half and rest[half] == " " else rest.split(" b/", 1)[0][2:]
 
 
-def shape_diff(lines, max_lines):
-    """Turn raw diff lines into typed, bounded rows for the panel.
+def empty_shape():
+    return {"diff": [], "added": 0, "removed": 0, "truncated": False,
+            "hiddenLines": 0, "binary": False, "cut": False}
 
-    The diff is generated with --reverse, so '-' is the chezmoi version and
-    '+' is what is on this machine now.
+
+def shape_diffs(text, wanted, max_lines, total_rows=TOTAL_DIFF_ROWS):
+    """Shape a multi-file git diff into bounded, typed rows per file.
+
+    Reads line by line and never holds more than `max_lines` rows for one
+    file or `total_rows` rows overall; lines past either limit are only
+    counted. Files not in `wanted` are skipped. The diff is generated with
+    --reverse, so '-' is the chezmoi version and '+' this machine's.
     """
-    rows = []
-    added = removed = 0
-    binary = False
+    out = {}
+    cur = None
     in_body = False
-    for line in lines:
+    left = total_rows
+    for raw in io.StringIO(text):
+        line = raw.rstrip("\n")
+        if line.startswith("diff --git "):
+            path = diff_path(line)
+            cur = out.setdefault(path, empty_shape()) if path in wanted else None
+            in_body = False
+            continue
+        if cur is None:
+            continue
         if line.startswith("@@"):
             in_body = True
-            rows.append({"t": "h", "s": clip(line)})
-            continue
-        if not in_body:
+            row = ("h", line)
+        elif not in_body:
             if line.startswith("Binary files") or line.startswith("GIT binary patch"):
-                binary = True
+                cur["binary"] = True
             continue
-        if line.startswith("+"):
-            added += 1
-            rows.append({"t": "a", "s": clip(line[1:])})
+        elif line.startswith("+"):
+            cur["added"] += 1
+            row = ("a", line[1:])
         elif line.startswith("-"):
-            removed += 1
-            rows.append({"t": "d", "s": clip(line[1:])})
+            cur["removed"] += 1
+            row = ("d", line[1:])
         elif line.startswith("\\"):
-            rows.append({"t": "m", "s": clip(line[1:].strip())})
+            row = ("m", line[1:].strip())
         else:
-            rows.append({"t": "c", "s": clip(line[1:] if line.startswith(" ") else line)})
-    truncated = len(rows) > max_lines
-    return {
-        "diff": rows[:max_lines],
-        "added": added,
-        "removed": removed,
-        "truncated": truncated,
-        "hiddenLines": max(0, len(rows) - max_lines),
-        "binary": binary,
-    }
+            row = ("c", line[1:] if line.startswith(" ") else line)
+        if len(cur["diff"]) < max_lines and left > 0:
+            cur["diff"].append({"t": row[0], "s": clip(row[1])})
+            left -= 1
+        else:
+            cur["truncated"] = True
+            cur["hiddenLines"] += 1
+    return out, cur
+
+
+def fit_output(result, limit=MAX_OUTPUT_BYTES):
+    """Drop the largest diffs until the serialized snapshot fits `limit`."""
+    data = json.dumps(result)
+    files = sorted(result.get("files", []), key=lambda f: len(f["diff"]), reverse=True)
+    for f in files:
+        if len(data.encode()) <= limit:
+            break
+        if f["diff"]:
+            f["diff"] = []
+            f["cut"] = True
+            data = json.dumps(result)
+    return data
 
 
 def parse_git(text):
@@ -204,9 +273,9 @@ def parse_git(text):
 
 
 def valid_target(path):
-    if not path or path.startswith("/") or "\x00" in path or "\n" in path:
+    if not path or len(path) > MAX_PATH_CHARS or path.startswith("/") or "\x00" in path or "\n" in path:
         return False
-    return ".." not in path.split("/")
+    return all(part not in ("", ".", "..") for part in path.split("/"))
 
 
 # ---------------------------------------------------------------- snapshot
@@ -226,14 +295,28 @@ def snapshot(max_lines):
 
     files = []
     if entries:
+        shown = entries[:MAX_FILES]
+        wanted = {e["path"] for e in shown}
         _, tout, _ = cz("managed", "--include=templates", timeout=30)
         _, eout, _ = cz("managed", "--include=encrypted", timeout=30)
-        templates = set(tout.splitlines())
-        encrypted = set(eout.splitlines())
-        dcode, dout, derr = cz("diff", "--reverse", timeout=90)
-        diffs = split_diff(dout) if dcode == 0 else {}
-        for e in entries[:MAX_FILES]:
-            shaped = shape_diff(diffs.get(e["path"], []), max_lines)
+        templates = set(tout.splitlines()) & wanted
+        encrypted = set(eout.splitlines()) & wanted
+        dcode, dout, _, dcut = capture(
+            [CHEZMOI, "--no-tty", "--color=false", "--no-pager", "diff", "--reverse"],
+            timeout=90, limit=DIFF_CAPTURE_LIMIT)
+        diffs, last = shape_diffs(dout, wanted, max_lines) if (dcode == 0 or dcut) else ({}, None)
+        del dout
+        if dcut:
+            # The diff stopped early: the file it stopped in is partial and
+            # the ones after it have no diff at all.
+            if last is not None:
+                last["cut"] = True
+            for p in wanted - set(diffs):
+                diffs[p] = dict(empty_shape(), cut=True)
+        for e in shown:
+            shaped = diffs.get(e["path"]) or empty_shape()
+            if e["apply"] == "R":
+                shaped["cut"] = False
             files.append({
                 "path": e["path"],
                 "status": e["local"] + e["apply"],
@@ -276,29 +359,147 @@ def require_target(path):
     return entries[path]
 
 
+# ---------------------------------------------------------------- private state
+#
+# Backups hold private dotfiles, so the tree under $XDG_STATE_HOME/x99.pantoufles
+# is opened one component at a time through directory file descriptors:
+# never through a symlink (O_NOFOLLOW), only directories this user owns, each
+# forced to 0700 before anything is written below it. Files are created with
+# O_EXCL | O_NOFOLLOW, mode 0600, relative to an already verified directory.
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+class UnsafeState(RuntimeError):
+    pass
+
+
+def open_state_base():
+    """The XDG state directory: must be ours and not writable by others."""
+    if not os.path.isabs(STATE_BASE):
+        raise UnsafeState("XDG_STATE_HOME must be an absolute path")
+    os.makedirs(STATE_BASE, mode=0o700, exist_ok=True)
+    fd = os.open(STATE_BASE, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o022:
+        os.close(fd)
+        raise UnsafeState("%s must be owned by you and not writable by others" % STATE_BASE)
+    return fd
+
+
+def open_private_dir(parent_fd, name, create=True):
+    """Open `name` under `parent_fd` as a private directory owned by us."""
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+    try:
+        fd = os.open(name, DIR_FLAGS, dir_fd=parent_fd)
+    except OSError as e:
+        raise UnsafeState("refusing %s: not a plain directory (%s)" % (name, e.strerror))
+    st = os.fstat(fd)
+    if st.st_uid != os.getuid():
+        os.close(fd)
+        raise UnsafeState("refusing %s: owned by another user" % name)
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.fchmod(fd, 0o700)
+    return fd
+
+
+def private_tree(*names):
+    """Open $XDG_STATE_HOME/<names...>, creating and verifying each level."""
+    fd = open_state_base()
+    try:
+        for name in names:
+            nfd = open_private_dir(fd, name)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def copy_into(root_fd, rel):
+    """Copy ~/rel to <root_fd>/rel without following links on either side."""
+    parts = rel.split("/")
+    dfd = os.dup(root_fd)
+    try:
+        for name in parts[:-1]:
+            nfd = open_private_dir(dfd, name)
+            os.close(dfd)
+            dfd = nfd
+        src = os.path.join(HOME, rel)
+        st = os.lstat(src)
+        name = parts[-1]
+        if stat.S_ISLNK(st.st_mode):
+            os.symlink(os.readlink(src), name, dir_fd=dfd)
+        elif stat.S_ISREG(st.st_mode):
+            sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o600, dir_fd=dfd)
+                try:
+                    while True:
+                        chunk = os.read(sfd, 1 << 16)
+                        if not chunk:
+                            break
+                        os.write(ofd, chunk)
+                    os.utime(ofd, ns=(st.st_atime_ns, st.st_mtime_ns))
+                finally:
+                    os.close(ofd)
+            finally:
+                os.close(sfd)
+    finally:
+        os.close(dfd)
+
+
 def backup(paths):
-    """Copy local files that apply is about to overwrite or delete."""
-    existing = [p for p in paths if os.path.isfile(os.path.join(HOME, p)) or os.path.islink(os.path.join(HOME, p))]
+    """Copy local files that apply is about to overwrite or delete.
+
+    Raises if the backup tree can't be made private, so nothing is applied
+    without the backup the panel promises.
+    """
+    existing = [p for p in paths if valid_target(p) and os.path.lexists(os.path.join(HOME, p))]
     if not existing:
         return ""
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    dest_root = os.path.join(BACKUP_DIR, stamp)
-    for p in existing:
-        dest = os.path.join(dest_root, p)
-        os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
-        shutil.copy2(os.path.join(HOME, p), dest, follow_symlinks=False)
-    os.chmod(BACKUP_DIR, 0o700)
-    prune_backups()
-    return dest_root
-
-
-def prune_backups():
+    backups_fd = private_tree(PLUGIN_ID, "backups")
     try:
-        sets = sorted(d for d in os.listdir(BACKUP_DIR) if os.path.isdir(os.path.join(BACKUP_DIR, d)))
-    except FileNotFoundError:
-        return
-    for old in sets[:-BACKUP_KEEP]:
-        shutil.rmtree(os.path.join(BACKUP_DIR, old), ignore_errors=True)
+        os.mkdir(stamp, 0o700, dir_fd=backups_fd)
+        stamp_fd = open_private_dir(backups_fd, stamp, create=False)
+        try:
+            for p in existing:
+                copy_into(stamp_fd, p)
+        finally:
+            os.close(stamp_fd)
+        prune_backups(backups_fd)
+    finally:
+        os.close(backups_fd)
+    return os.path.join(BACKUP_DIR, stamp)
+
+
+def prune_backups(backups_fd):
+    """Keep the newest BACKUP_KEEP sets; only touch real stamp directories."""
+    sets = []
+    for name in os.listdir(backups_fd):
+        if not STAMP_RE.match(name):
+            continue
+        st = os.stat(name, dir_fd=backups_fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            sets.append(name)
+    for old in sorted(sets)[:-BACKUP_KEEP]:
+        shutil.rmtree(old, dir_fd=backups_fd, ignore_errors=True)
+
+
+def open_backups():
+    fd = private_tree(PLUGIN_ID, "backups")
+    os.close(fd)
+    subprocess.Popen(["uwsm-app", "--", "xdg-open", BACKUP_DIR], cwd=HOME,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return True, ""
 
 
 def action(argv):
@@ -390,17 +591,32 @@ def merge_env():
     if shutil.which(command, path=e.get("PATH")):
         return e, ""
     if os.path.basename(command) == "vimdiff" and shutil.which("nvim", path=e.get("PATH")):
-        shim_dir = os.path.join(STATE_DIR, "shims")
-        os.makedirs(shim_dir, mode=0o700, exist_ok=True)
-        shim = os.path.join(shim_dir, "vimdiff")
-        with open(shim, "w") as f:
-            f.write('#!/bin/sh\nexec nvim -d "$@"\n')
-        os.chmod(shim, 0o755)
-        e["PATH"] = shim_dir + os.pathsep + e.get("PATH", "")
+        write_shim("vimdiff", '#!/bin/sh\nexec nvim -d "$@"\n')
+        e["PATH"] = SHIM_DIR + os.pathsep + e.get("PATH", "")
         return e, "nvim -d"
     raise RuntimeError(
         "merge tool %r not found — install it or set merge.command in chezmoi's config" % command
     )
+
+
+def write_shim(name, body):
+    """Atomically (re)write an executable in the verified private shim dir."""
+    fd = private_tree(PLUGIN_ID, "shims")
+    tmp = ".%s.%d" % (name, os.getpid())
+    try:
+        try:
+            os.unlink(tmp, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        ofd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      0o700, dir_fd=fd)
+        try:
+            os.write(ofd, body.encode())
+        finally:
+            os.close(ofd)
+        os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def pause(message):
@@ -449,7 +665,7 @@ def terminal(verb, path):
         if code != 0:
             pause("chezmoi %s exited with status %d." % (verb, code))
         return code
-    except RuntimeError as err:
+    except (RuntimeError, OSError) as err:
         pause("Pantoufles: %s" % err)
         return 1
 
@@ -470,7 +686,14 @@ def main(argv):
             n = int(argv[1]) if len(argv) > 1 else DEFAULT_MAX_DIFF_LINES
         except ValueError:
             n = DEFAULT_MAX_DIFF_LINES
-        print(json.dumps(snapshot(max(20, min(n, 5000)))))
+        print(fit_output(snapshot(max(20, min(n, 5000)))))
+        return 0
+    if argv[0] == "open-backups":
+        try:
+            ok, message = open_backups()
+        except (RuntimeError, OSError) as e:
+            ok, message = False, str(e)
+        print(json.dumps({"ok": ok, "message": message}))
         return 0
     if argv[0] == "term":
         if len(argv) != 3:

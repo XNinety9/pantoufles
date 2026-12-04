@@ -60,6 +60,7 @@
   "diff.binary": "Fichier binaire — pas de diff texte.",
   "diff.script": "Un script que chezmoi exécuterait.",
   "diff.none": "Pas de différence de contenu (droits ou état uniquement).",
+  "diff.cut": "Diff trop volumineux pour être affiché en entier — utilise Fusionner pour le voir.",
   "diff.hidden": { "one": "%1 ligne de plus non affichée — Fusionner pour tout voir", "other": "%1 lignes de plus non affichées — Fusionner pour tout voir" },
 
   "hint.script": "Les scripts ne s'exécutent qu'avec « Tout appliquer ».",

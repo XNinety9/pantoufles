@@ -48,6 +48,8 @@
   "files.more": { "one": "…et %1 autre fichier", "other": "…et %1 autres fichiers" },
 
   "repo.dirty": { "one": "%1 modif non commitée", "other": "%1 modifs non commitées" },
+  "repo.tooMany": "Trop de changements pour les lister ici — commite-les dans lazygit.",
+  "repo.scroll": "Fais défiler pour voir chaque fichier qui sera commité.",
   "repo.unpushed": "des commits attendent d'être poussés",
   "repo.clean": "propre",
   "repo.messagePlaceholder": "Message de commit (optionnel, c pour écrire, Entrée pour commit & push)",

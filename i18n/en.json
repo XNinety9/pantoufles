@@ -48,6 +48,8 @@
   "files.more": { "one": "…and %1 more file", "other": "…and %1 more files" },
 
   "repo.dirty": { "one": "%1 uncommitted change", "other": "%1 uncommitted changes" },
+  "repo.tooMany": "Too many changes to list here — commit them in lazygit.",
+  "repo.scroll": "Scroll to see every file that will be committed.",
   "repo.unpushed": "commits waiting to be pushed",
   "repo.clean": "clean",
   "repo.messagePlaceholder": "Commit message (optional, c to focus, Enter to commit & push)",

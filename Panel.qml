@@ -584,9 +584,17 @@ Panel {
                 visible: cz.gitDirty > 0
                 width: parent.width
                 spacing: Style.space(2)
-                Repeater {
-                  model: cz.git && cz.git.dirty ? cz.git.dirty.slice(0, 8) : []
-                  Row {
+                // Every file Commit & push would record is listed (scroll
+                // past ~8 rows); the helper refuses to commit a set the panel
+                // couldn't show in full.
+                ListView {
+                  id: dirtyList
+                  width: parent.width
+                  height: Math.min(contentHeight, Style.space(18) * 8)
+                  clip: true
+                  boundsBehavior: Flickable.StopAtBounds
+                  model: cz.git && cz.git.dirty ? cz.git.dirty : []
+                  delegate: Row {
                     id: dirtyRow
                     required property var modelData
                     spacing: Style.space(8)
@@ -594,7 +602,7 @@ Panel {
                       textFormat: Text.PlainText
                       width: Style.space(22)
                       text: String(dirtyRow.modelData.code || "")
-                      color: dirtyRow.modelData.code === "??" ? root.addColor : root.accent
+                      color: dirtyRow.modelData.code === "A" || dirtyRow.modelData.code === "??" ? root.addColor : (dirtyRow.modelData.code === "D" ? root.delColor : root.accent)
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                     }
@@ -609,8 +617,8 @@ Panel {
                 }
                 Text {
                   textFormat: Text.PlainText
-                  visible: cz.gitDirty > 8
-                  text: "… +" + Commons.I18n.formatNumber(cz.gitDirty - 8)
+                  visible: dirtyList.contentHeight > dirtyList.height || cz.gitDirty > dirtyList.count
+                  text: cz.gitDirty > dirtyList.count ? strings.t("repo.tooMany") : strings.t("repo.scroll")
                   color: root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption

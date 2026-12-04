@@ -58,6 +58,7 @@ BACKUP_MAX_BYTES = 512 << 20    # one backup set; larger applies are refused
 BACKUP_MAX_ENTRIES = 50000      # files, links and directories in one set
 BACKUP_MAX_DEPTH = 64
 MAX_APPLY_ARGS = 1 << 20         # bytes of target paths passed to one apply
+FINGERPRINT_MAX_BYTES = 64 << 20  # working-tree bytes read to fingerprint a commit
 MIN_FREE_BYTES = 64 << 20       # left free on the backup filesystem
 SOURCE_BACKUP = "chezmoi-source"  # where source files go inside a backup set
 MAX_MESSAGE_CHARS = 2000        # commit message
@@ -94,7 +95,7 @@ def env():
     return e
 
 
-def capture(args, timeout=60, limit=STDOUT_LIMIT, err_limit=STDERR_LIMIT):
+def capture(args, timeout=60, limit=STDOUT_LIMIT, err_limit=STDERR_LIMIT, extra_env=None):
     """Run a command with both output streams bounded while they are read.
 
     Returns (code, stdout, stderr, truncated). Once stdout passes `limit`
@@ -108,7 +109,7 @@ def capture(args, timeout=60, limit=STDOUT_LIMIT, err_limit=STDERR_LIMIT):
     if timeout <= 0:
         return 124, "", "time budget exhausted before %s" % " ".join(args[:3]), False
     try:
-        p = subprocess.Popen(args, cwd=HOME, env=env(), stdin=subprocess.DEVNULL,
+        p = subprocess.Popen(args, cwd=HOME, env=dict(env(), **(extra_env or {})), stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              start_new_session=True)
     except FileNotFoundError:
@@ -177,8 +178,8 @@ def kill_group(p):
         pass
 
 
-def run(args, timeout=60, limit=STDOUT_LIMIT):
-    return capture(args, timeout=timeout, limit=limit)[:3]
+def run(args, timeout=60, limit=STDOUT_LIMIT, extra_env=None):
+    return capture(args, timeout=timeout, limit=limit, extra_env=extra_env)[:3]
 
 
 def run_complete(args, timeout=60, limit=STDOUT_LIMIT):
@@ -194,8 +195,8 @@ def cz(*args, timeout=60):
     return run([CHEZMOI, "--no-tty", "--color=false", "--no-pager"] + list(args), timeout=timeout)
 
 
-def git(*args, timeout=60):
-    return run([CHEZMOI, "--no-tty", "git", "--"] + list(args), timeout=timeout)
+def git(*args, timeout=60, extra_env=None):
+    return run([CHEZMOI, "--no-tty", "git", "--"] + list(args), timeout=timeout, extra_env=extra_env)
 
 
 def clip(text, n=MAX_LINE_CHARS):
@@ -337,51 +338,130 @@ def fit_output(result, limit=MAX_OUTPUT_BYTES):
     return data
 
 
-def git_entries(text):
-    """The change lines of `git status --porcelain=v2` (no headers)."""
-    return [l for l in text.split("\n") if l and not l.startswith("# ")]
+def parse_raw(raw):
+    """`git diff --raw -z --no-renames` records: [(status, mode, blob, path)]."""
+    parts = raw.split("\0")
+    out = []
+    i = 0
+    while i + 1 < len(parts):
+        meta, path = parts[i], parts[i + 1]
+        i += 2
+        fields = meta.lstrip(":").split(" ")
+        if len(fields) != 5 or not path:
+            raise RuntimeError("unexpected git diff output")
+        out.append((fields[4][:1], fields[1], fields[3], path))
+    return out
 
 
-def git_fingerprint(text):
-    """Identity of the exact change set, so Commit & push can refuse to
-    commit anything other than what the panel showed."""
+def parse_status_z(text):
+    """`git status --porcelain=v2 -z --branch` → (headers, entries).
+
+    entries: [{"code", "path", "orig", "staged", "worktree"}] with the
+    paths unquoted (NUL-separated records; a rename carries its original
+    path as the next record).
+    """
+    headers, entries = {}, []
+    recs = text.split("\0")
+    i = 0
+    while i < len(recs):
+        r = recs[i]
+        i += 1
+        if not r:
+            continue
+        if r.startswith("# "):
+            parts = r.split(" ", 2)
+            if len(parts) == 3:
+                headers[parts[1]] = parts[2]
+        elif r.startswith("1 ") or r.startswith("2 "):
+            fields = r.split(" ", 8 if r[0] == "1" else 9)
+            if len(fields) < (9 if r[0] == "1" else 10):
+                raise RuntimeError("unexpected git status output")
+            orig = ""
+            if r[0] == "2":
+                orig = recs[i] if i < len(recs) else ""
+                i += 1
+            xy = fields[1]
+            entries.append({"code": xy.replace(".", " ").strip() or "M", "path": fields[-1], "orig": orig,
+                            "staged": xy[0] != ".", "worktree": xy[1] != ".",
+                            "submodule": fields[2].startswith("S") or "160000" in fields[3:6]})
+        elif r.startswith("? "):
+            entries.append({"code": "??", "path": r[2:], "orig": "", "staged": False, "worktree": True,
+                            "submodule": False})
+        elif r.startswith("u "):
+            fields = r.split(" ", 10)
+            if len(fields) == 11:
+                entries.append({"code": "UU", "path": fields[10], "orig": "", "staged": True, "worktree": True,
+                                "submodule": fields[2].startswith("S")})
+        elif r.startswith("! "):
+            continue
+        else:
+            raise RuntimeError("unexpected git status output")
+    return headers, entries
+
+
+def content_fingerprint(toplevel, entries):
+    """Identity of what a commit of `entries` would record, read from the
+    working tree without writing anything (no `git add`, no filters).
+
+    Covers each path, its status code and the bytes (or link target) on
+    disk. Returns None past FINGERPRINT_MAX_BYTES: too much to review.
+    """
     h = hashlib.sha256()
-    for line in sorted(git_entries(text)):
-        h.update(line.encode("utf-8", "surrogateescape") + b"\0")
+    budget = FINGERPRINT_MAX_BYTES
+    paths = set()
+    for e in entries:
+        paths.add((e["path"], e["code"]))
+        if e["orig"]:
+            paths.add((e["orig"], "<-"))
+    for path, code in sorted(paths):
+        full = os.path.join(toplevel, path)
+        try:
+            st = os.lstat(full)
+        except FileNotFoundError:
+            kind, digest = "-", ""
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                kind, digest = "l", hashlib.sha256(os.fsencode(os.readlink(full))).hexdigest()
+            elif stat.S_ISREG(st.st_mode):
+                budget -= st.st_size
+                if budget < 0:
+                    return None
+                fh = hashlib.sha256()
+                fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    left = st.st_size + 1  # one byte more means it is growing
+                    while left > 0:
+                        chunk = os.read(fd, min(1 << 16, left))
+                        if not chunk:
+                            break
+                        fh.update(chunk)
+                        left -= len(chunk)
+                    if left <= 0:
+                        return None  # changing while read: not reviewable
+                finally:
+                    os.close(fd)
+                kind, digest = "f%o" % (st.st_mode & 0o111), fh.hexdigest()
+            else:
+                kind, digest = "d", ""
+        h.update(("%s\0%s\0%s\0%s\n" % (path, code, kind, digest)).encode("utf-8", "surrogateescape"))
     return h.hexdigest()
 
 
-def parse_git(text):
-    info = {"branch": "", "upstream": "", "ahead": 0, "behind": 0, "dirty": [], "available": True,
-            "total": len(git_entries(text)), "fingerprint": git_fingerprint(text)}
-    for line in text.splitlines():
-        if line.startswith("# branch.head "):
-            info["branch"] = line.split(" ", 2)[2]
-        elif line.startswith("# branch.upstream "):
-            info["upstream"] = line.split(" ", 2)[2]
-        elif line.startswith("# branch.ab "):
-            for part in line.split()[2:]:
-                try:
-                    if part.startswith("+"):
-                        info["ahead"] = int(part[1:])
-                    elif part.startswith("-"):
-                        info["behind"] = int(part[1:])
-                except ValueError:
-                    pass
-        elif line.startswith("1 ") or line.startswith("2 "):
-            fields = line.split(" ", 8) if line.startswith("1 ") else line.split(" ", 9)
-            if len(fields) < (9 if line.startswith("1 ") else 10):
-                continue  # malformed or cut line
-            path = fields[-1].split("\t")[0]
-            info["dirty"].append({"code": fields[1].replace(".", " ").strip() or "M", "path": clip(path, 200)})
-        elif line.startswith("? "):
-            info["dirty"].append({"code": "??", "path": clip(line[2:], 200)})
-        elif line.startswith("u "):
-            fields = line.split(" ", 10)
-            if len(fields) == 11:
-                info["dirty"].append({"code": "UU", "path": clip(fields[10], 200)})
-        if len(info["dirty"]) >= MAX_FILES:
-            break
+def parse_git(text, fingerprint=""):
+    """Panel data from `git status --porcelain=v2 -z --branch`."""
+    headers, entries = parse_status_z(text)
+    info = {"branch": headers.get("branch.head", ""), "upstream": headers.get("branch.upstream", ""),
+            "ahead": 0, "behind": 0, "available": True, "total": len(entries),
+            "fingerprint": fingerprint or "",
+            "dirty": [{"code": e["code"], "path": clip(e["path"], 200)} for e in entries[:MAX_FILES]]}
+    for part in headers.get("branch.ab", "").split():
+        try:
+            if part.startswith("+"):
+                info["ahead"] = int(part[1:])
+            elif part.startswith("-"):
+                info["behind"] = int(part[1:])
+        except ValueError:
+            pass
     return info
 
 
@@ -447,11 +527,16 @@ def snapshot(max_lines):
                 **shaped,
             })
 
+    # Read-only: status and a fingerprint of the working-tree content; no
+    # `git add` (no filters, no objects written) until Commit & push.
     try:
-        gcode, gout, gerr = git_status()
-    except Truncated as e:
-        gcode, gout, gerr = 1, "", str(e)
-    gitinfo = parse_git(gout) if gcode == 0 else {"available": False, "error": short_error(gerr)}
+        gout, _, fp = repo_fingerprint()
+        gitinfo = parse_git(gout, fp or "")
+        gitinfo["tooLarge"] = fp is None
+        gcode = 0
+    except (RuntimeError, OSError) as e:
+        gcode = 1
+        gitinfo = {"available": False, "error": short_error(str(e))}
     if gcode == 0:
         gitinfo["operation"] = repo_operation()
 
@@ -480,8 +565,118 @@ def current_entries(strict=False):
 
 
 def git_status():
-    return run_complete([CHEZMOI, "--no-tty", "git", "--", "status", "--porcelain=v2", "--branch",
+    """Branch header and tracked entries; untracked files come from
+    preview_commit, which lists what a commit would actually record."""
+    return run_complete([CHEZMOI, "--no-tty", "git", "--", "status", "--porcelain=v2", "-z", "--branch",
                          "--untracked-files=all"], timeout=30)
+
+
+def git_toplevel():
+    code, out, err = git("rev-parse", "--show-toplevel", timeout=20)
+    top = out.strip()
+    if code != 0 or not os.path.isabs(top):
+        raise RuntimeError(git_error(err, out))
+    return top
+
+
+def repo_fingerprint():
+    """(status text, entries, fingerprint) of the source repo right now."""
+    code, out, err = git_status()
+    if code != 0:
+        raise RuntimeError(git_error(err, out))
+    _, entries = parse_status_z(out)
+    return out, entries, content_fingerprint(git_toplevel(), entries)
+
+
+def clean_stale_tmp(dfd):
+    """Drop temp files left by a helper that was killed (pid gone)."""
+    for name in os.listdir(dfd):
+        m = re.match(r"^(?:index|paths)-(\d+)-[0-9a-f]+(?:\.lock)?$", name)
+        if not m:
+            continue
+        try:
+            os.kill(int(m.group(1)), 0)
+            continue  # still running
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        try:
+            os.unlink(name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+
+
+def git_dir():
+    code, out, err = git("rev-parse", "--absolute-git-dir", timeout=20)
+    gitdir = out.strip()
+    if code != 0 or not os.path.isabs(gitdir):
+        raise RuntimeError(git_error(err, out))
+    return gitdir
+
+
+def preview_commit():
+    """Stage everything into a private copy of the index, never the real one.
+
+    Returns (index_path, changes): the temporary index (to commit from, then
+    drop_index) and the changes it records against HEAD. The real index —
+    including anything the user staged — is left as it is.
+    """
+    gitdir = git_dir()
+    dfd = private_tree(PLUGIN_ID, "tmp")
+    clean_stale_tmp(dfd)
+    name = "index-%d-%s" % (os.getpid(), os.urandom(6).hex())
+    try:
+        ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      0o600, dir_fd=dfd)
+        has_index = False
+        try:
+            try:
+                sfd = os.open(os.path.join(gitdir, "index"), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                sfd = None
+            if sfd is not None:
+                try:
+                    while True:
+                        chunk = os.read(sfd, 1 << 16)
+                        if not chunk:
+                            break
+                        write_all(ofd, chunk)
+                        has_index = True
+                finally:
+                    os.close(sfd)
+        finally:
+            os.close(ofd)
+        if not has_index:
+            os.unlink(name, dir_fd=dfd)  # git starts an empty index itself
+    finally:
+        os.close(dfd)
+    path = os.path.join(STATE_DIR, "tmp", name)
+    try:
+        e = index_env(path)
+        code, out, err = git("add", "-A", timeout=120, extra_env=e)
+        if code != 0:
+            raise RuntimeError(git_error(err, out))
+        code, raw, err, cut = capture([CHEZMOI, "--no-tty", "git", "--", "diff", "--cached", "--no-renames",
+                                       "--full-index", "--raw", "-z"], timeout=60, extra_env=e)
+        if code != 0 or cut:
+            raise RuntimeError(git_error(err, raw) if code else "too many changes to list")
+        return path, parse_raw(raw)
+    except BaseException:
+        drop_index(path)
+        raise
+
+
+def index_env(path):
+    return {"GIT_INDEX_FILE": path, "GIT_LITERAL_PATHSPECS": "1"}
+
+
+def drop_index(path):
+    for p in (path, path + ".lock"):
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
 
 
 def repo_operation():
@@ -971,52 +1166,7 @@ def action(argv):
         return False, message
 
     if verb == "commit-push":
-        # Commit exactly what the panel showed: `arg` is the fingerprint of
-        # the change list it displayed (every untracked file listed).
-        expected = argv[1] if len(argv) > 1 else ""
-        message_arg = argv[2] if len(argv) > 2 else ""
-        require_idle_repo()
-        code, gout, gerr = git_status()
-        if code != 0:
-            return False, git_error(gerr, gout)
-        lines = git_entries(gout)
-        if len(lines) > MAX_FILES:
-            raise RuntimeError("too many changes to review here — commit them in lazygit")
-        if lines and git_fingerprint(gout) != expected:
-            raise RuntimeError("the repo changed since the panel showed it — check the list and try again")
-        shown = set()
-        for l in lines:
-            fields = l.split(" ", 8) if l.startswith("1 ") else l.split(" ", 9) if l.startswith("2 ") else None
-            if l.startswith("? "):
-                shown.add(l[2:])
-            elif fields and len(fields) in (9, 10):
-                shown.update(fields[-1].split("\t"))
-        code, out, err = git("add", "-A")
-        if code != 0:
-            return False, git_error(err, out)
-        code, staged, err = git("diff", "--cached", "--name-only")
-        if code != 0:
-            return False, git_error(err, staged)
-        names = [n for n in staged.splitlines() if n]
-        if set(names) - shown:
-            rcode, _, _ = git("reset", "-q")
-            raise RuntimeError("the repo changed while committing — nothing committed%s, try again"
-                               % ("" if rcode == 0 else " (and unstaging failed; check lazygit)"))
-        committed = False
-        if names:
-            message = message_arg.strip()[:MAX_MESSAGE_CHARS] or default_message(names)
-            code, out, err = git("commit", "-m", message, timeout=60)
-            if code != 0:
-                return False, git_error(err, out)
-            committed = True
-        code, gout, _ = git("status", "--porcelain=v2", "--branch")
-        info = parse_git(gout)
-        if not info["upstream"]:
-            return committed, "committed; no upstream to push to" if committed else "nothing to commit"
-        if info["ahead"] == 0:
-            return True, "committed" if committed else "nothing to push"
-        code, out, err = git("push", timeout=120)
-        return code == 0, "" if code == 0 else git_error(err, out)
+        return commit_push(argv[1] if len(argv) > 1 else "", argv[2] if len(argv) > 2 else "")
 
     raise RuntimeError("unknown action %s" % verb)
 
@@ -1121,6 +1271,161 @@ def terminal(verb, path):
     except (RuntimeError, OSError) as err:
         pause("Pantoufles: %s" % err)
         return 1
+
+
+def commit_push(expected, message_arg):
+    """Commit exactly the content the panel showed, then push.
+
+    `expected` is the snapshot's content fingerprint. The commit is built in
+    a private index; the real index is only touched after a successful
+    commit, and only for the paths that commit changed.
+    """
+    require_idle_repo()
+    gitdir = git_dir()
+    if os.path.lexists(os.path.join(gitdir, "index.lock")):
+        raise RuntimeError("another git process holds the index (index.lock) — try again")
+    status, entries, fp = repo_fingerprint()
+    committed = False
+    note = ""
+    if entries:
+        if fp is None:
+            raise RuntimeError("too large or still changing to review here — commit it in lazygit")
+        if len(entries) > MAX_FILES:
+            raise RuntimeError("too many changes to review here — commit them in lazygit")
+        if fp != expected:
+            raise RuntimeError("the repo changed since the panel showed it — check the list and try again")
+        if any(e["submodule"] for e in entries) or any(
+                os.path.isdir(os.path.join(git_toplevel(), e["path"])) and not os.path.islink(
+                    os.path.join(git_toplevel(), e["path"])) for e in entries):
+            raise RuntimeError("submodule or nested repository changes — commit them in lazygit")
+        shown = {e["path"] for e in entries} | {e["orig"] for e in entries if e["orig"]}
+        split = {e["path"] for e in entries if e["staged"] and e["worktree"] and e["code"] != "UU"}
+        index, changes = preview_commit()
+        try:
+            names = [c[3] for c in changes]
+            if set(names) - shown:
+                raise RuntimeError("the repo changed since the panel showed it — check the list and try again")
+            # Staged one way, changed again in the working copy: committing
+            # the working copy would drop the staged version.
+            lost = split & set(names)
+            if lost:
+                raise RuntimeError("%s has staged changes that differ from the working copy — "
+                                   "commit it in lazygit" % clip(sorted(lost)[0], 80))
+            if repo_fingerprint()[2] != expected:
+                raise RuntimeError("the repo changed while committing — nothing committed, try again")
+            if names:
+                ienv = index_env(index)
+                code, tree, err = git("write-tree", timeout=60, extra_env=ienv)
+                if code != 0:
+                    return False, git_error(err, tree)
+                message = message_arg.strip()[:MAX_MESSAGE_CHARS] or default_message(names)
+                code, out, err = git("commit", "-q", "-m", message, timeout=60, extra_env=ienv)
+                if code != 0:
+                    return False, git_error(err, out)
+                committed = True
+        finally:
+            drop_index(index)
+        if committed:
+            code, done, _ = git("diff-tree", "-r", "--root", "--no-commit-id", "--name-only", "-z", "HEAD",
+                                timeout=60)
+            paths = [p for p in done.split("\0") if p]
+            if code != 0 or not sync_index(paths):
+                note = ("committed; the index still shows the old version of %d file(s) — "
+                        "run git reset -q HEAD -- <those files>" % len(paths))
+            code, head_tree, _ = git("rev-parse", "HEAD^{tree}", timeout=20)
+            if head_tree.strip() != tree.strip():
+                # A commit hook changed what was committed: don't publish
+                # something the panel never showed.
+                return False, "a commit hook changed the commit — committed but not pushed; check it in lazygit"
+            code, head, _ = git("rev-parse", "HEAD", timeout=20)
+            if code == 0:
+                remember_commit(head.strip())
+    code, gout, _ = git("status", "--porcelain=v2", "-z", "--branch", "--untracked-files=no")
+    info = parse_git(gout) if code == 0 else {"upstream": "", "ahead": 0}
+    if not info["upstream"]:
+        return committed, note or ("committed; no upstream to push to" if committed else "nothing to commit")
+    if info["ahead"] == 0:
+        return True, note or ("committed" if committed else "nothing to push")
+    # Only push commits this panel made and checked: anything else ahead
+    # (made elsewhere, or changed by a hook) was never shown here.
+    code, ahead, _ = git("rev-list", "@{upstream}..HEAD", timeout=30)
+    known = set(known_commits())
+    unknown = [c for c in ahead.split() if c not in known] if code == 0 else ["?"]
+    if unknown:
+        return False, ("%s; %d local commit(s) not made from this panel — push them from lazygit"
+                           % ("committed" if committed else "nothing pushed", len(unknown)))
+    code, out, err = git("push", timeout=120)
+    return code == 0, note if code == 0 else git_error(err, out)
+
+
+COMMITS_FILE = "commits"
+COMMITS_KEEP = 50
+
+
+def known_commits():
+    """Commits this panel created and verified (tree = what it showed)."""
+    try:
+        fd = private_tree(PLUGIN_ID)
+    except (RuntimeError, OSError):
+        return []
+    try:
+        rfd = os.open(COMMITS_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    except OSError:
+        os.close(fd)
+        return []
+    try:
+        data = os.read(rfd, 64 << 10).decode("ascii", "replace")
+    finally:
+        os.close(rfd)
+        os.close(fd)
+    return [l for l in data.split() if re.fullmatch(r"[0-9a-f]{40,64}", l)]
+
+
+def remember_commit(sha):
+    if not re.fullmatch(r"[0-9a-f]{40,64}", sha):
+        return
+    keep = ([c for c in known_commits() if c != sha] + [sha])[-COMMITS_KEEP:]  # oldest first
+    fd = private_tree(PLUGIN_ID)
+    tmp = ".%s.%d" % (COMMITS_FILE, os.getpid())
+    try:
+        try:
+            os.unlink(tmp, dir_fd=fd)
+        except FileNotFoundError:
+            pass
+        ofd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)
+        try:
+            write_all(ofd, ("\n".join(keep) + "\n").encode())
+            os.fsync(ofd)
+        finally:
+            os.close(ofd)
+        os.replace(tmp, COMMITS_FILE, src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def sync_index(paths):
+    """After a commit from a private index, set the real index entries of
+    the committed paths to HEAD; other entries stay as the user left them."""
+    if not paths:
+        return True
+    dfd = private_tree(PLUGIN_ID, "tmp")
+    name = "paths-%d-%s" % (os.getpid(), os.urandom(6).hex())
+    try:
+        ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      0o600, dir_fd=dfd)
+        try:
+            write_all(ofd, "".join(p + "\0" for p in paths).encode("utf-8", "surrogateescape"))
+        finally:
+            os.close(ofd)
+        code, _, _ = git("reset", "-q", "--pathspec-from-file=" + os.path.join(STATE_DIR, "tmp", name),
+                         "--pathspec-file-nul", "HEAD", timeout=60, extra_env={"GIT_LITERAL_PATHSPECS": "1"})
+        return code == 0
+    finally:
+        try:
+            os.unlink(name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        os.close(dfd)
 
 
 def default_message(names):

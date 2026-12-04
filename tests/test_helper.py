@@ -73,15 +73,24 @@ elif cmd == "managed" and "--include=encrypted" in args and os.environ.get("STUB
 elif cmd == "managed":
     if "--include=templates" in args: print(".zshrc")
     if "--include=encrypted" in args: print(os.environ.get("STUB_ENCRYPTED", ".config/new.conf"))
+elif cmd == "git" and os.environ.get("STUB_REAL_GIT"):
+    os.execvp("git", ["git", "-C", os.environ["STUB_REAL_GIT"]] + args[2:])
 elif cmd == "git":
     g = args[2:]
     if g[:1] == ["status"]:
-        print("# branch.head main\\n# branch.upstream origin/main\\n# branch.ab +2 -1")
-        print("1 .M N... 100644 100644 100644 aa bb dot_zshrc")
-        print("? dot_new")
+        sep = "\\0" if "-z" in g else "\\n"
+        recs = ["# branch.head main", "# branch.upstream origin/main", "# branch.ab +2 -1",
+                "1 .M N... 100644 100644 100644 aa bb dot_zshrc", "? dot_new"]
+        sys.stdout.write(sep.join(recs) + sep)
+    elif g[:2] == ["diff", "--cached"] and "--raw" in g:
+        z = "0" * 40
+        sys.stdout.write(":100644 100644 %s %s M\\0dot_zshrc\\0" % ("a" * 40, os.environ.get("STUB_BLOB", "b" * 40)))
+        sys.stdout.write(":000000 100644 %s %s A\\0dot_new\\0" % (z, "c" * 40))
     elif g[:2] == ["diff", "--cached"]:
         print("dot_zshrc")
         if os.environ.get("STUB_EXTRA_STAGED"): print("private_dot_ssh/private_id_ed25519")
+    elif g[:1] == ["write-tree"] or g[:2] == ["rev-parse", "HEAD^{tree}"]:
+        print("t" * 40)
     elif g[:1] == ["rev-parse"]:
         if os.environ.get("STUB_REVPARSE") == "fail":
             sys.stderr.write("fatal: unable to read index\\n"); sys.exit(128)
@@ -257,7 +266,7 @@ class HelperTest(StubCase):
         r = self.run_helper("commit-push", fp, "")
         self.assertTrue(r["ok"], r)
         calls = self.calls()
-        commit = [c for c in calls if c.startswith("git -- commit -m")]
+        commit = [c for c in calls if c.startswith("git -- commit -q -m")]
         self.assertEqual(len(commit), 1)
         self.assertRegex(commit[0], r"Update dot_zshrc")
         self.assertIn("git -- push", calls)
@@ -536,10 +545,12 @@ class AuditTest(StubCase):
         self.run_helper("readd", ".config/app.conf")
         self.assertIn("re-add --recursive=false -- %s/.config/app.conf" % self.home, self.calls())
 
-    def test_parse_git_ignores_cut_lines(self):
+    def test_parse_raw_rejects_malformed_output(self):
         h = self.helper()
-        info = h.parse_git("# branch.head main\n1 .M N...\n2 R. x\nu UU\n? new\n")
-        self.assertEqual(info["dirty"], [{"code": "??", "path": "new"}])
+        with self.assertRaises(RuntimeError):
+            h.parse_raw(":100644 100644 aa\0dot_a\0")
+        self.assertEqual(h.parse_raw(":100644 100644 %s %s M\0dot a\0" % ("a" * 40, "b" * 40)),
+                         [("M", "100644", "b" * 40, "dot a")])
 
     def test_quoted_diff_names_are_skipped(self):
         h = self.helper()
@@ -548,8 +559,8 @@ class AuditTest(StubCase):
     def test_commit_message_is_bounded(self):
         fp = self.run_helper("snapshot")["git"]["fingerprint"]
         self.run_helper("commit-push", fp, "x" * 10000)
-        (commit,) = [c for c in self.calls() if c.startswith("git -- commit -m")]
-        self.assertLessEqual(len(commit), len("git -- commit -m ") + 2000)
+        (commit,) = [c for c in self.calls() if c.startswith("git -- commit -q -m")]
+        self.assertLessEqual(len(commit), len("git -- commit -q -m ") + 2000)
 
 
 class DirectoryBackupTest(StubCase):
@@ -842,24 +853,14 @@ class ReviewRound5Test(StubCase):
             r = self.run_helper(*args, STUB_GITDIR=g)
             self.assertFalse(r["ok"], args)
             self.assertIn("middle of a merge", r["message"])
-        self.assertFalse(any(c.split(" ")[0] in ("apply", "re-add") or "git -- add" in c for c in self.calls()))
+        # (the snapshot's `git add` only targets a private index)
+        self.assertFalse(any(c.split(" ")[0] in ("apply", "re-add") or "git -- commit" in c for c in self.calls()))
 
     # ---- commit & push
-    def test_commit_lists_every_untracked_file(self):
-        self.run_helper("snapshot")
-        self.assertTrue(any("--untracked-files=all" in c for c in self.calls() if c.startswith("git -- status")))
-
     def test_commit_refuses_a_change_set_the_panel_did_not_show(self):
         r = self.run_helper("commit-push", "0" * 64, "msg")
         self.assertFalse(r["ok"])
         self.assertIn("changed since", r["message"])
-        self.assertFalse(any(c.startswith("git -- add") for c in self.calls()))
-
-    def test_commit_unstages_and_refuses_unlisted_staged_files(self):
-        fp = self.run_helper("snapshot")["git"]["fingerprint"]
-        r = self.run_helper("commit-push", fp, "msg", STUB_EXTRA_STAGED="1")
-        self.assertFalse(r["ok"])
-        self.assertIn("git -- reset -q", self.calls())
         self.assertFalse(any(c.startswith("git -- commit") for c in self.calls()))
 
     # ---- secrets and disk
@@ -910,6 +911,220 @@ class ReviewRound6Test(StubCase):
         d = self.run_helper("snapshot", STUB_ENC_FAIL="1")
         self.assertTrue(d["ok"])
         self.assertTrue(all(f["diff"] == [] for f in d["files"]))
+
+
+class CommitIndexTest(StubCase):
+    """Commit & push with a real git repo: the real index is never used to
+    stage, the fingerprint covers content, and refusals leave it intact."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.tmp.name, "src")
+        self.remote = os.path.join(self.tmp.name, "remote.git")
+        self.genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                         GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t", HOME=self.home)
+        self.g("init", "-q", "--bare", "-b", "main", self.remote, cwd=self.tmp.name)
+        os.makedirs(self.repo)
+        self.g("init", "-q", "-b", "main")
+        self.write("dot_a", "a1\n")
+        self.g("add", "-A")
+        self.g("commit", "-qm", "init")
+        self.g("remote", "add", "origin", self.remote)
+        self.g("push", "-qu", "origin", "main")
+
+    def g(self, *args, cwd=None):
+        return subprocess.run(["git"] + list(args), cwd=cwd or self.repo, env=self.genv, check=True,
+                              capture_output=True, text=True).stdout
+
+    def write(self, rel, text):
+        path = os.path.join(self.repo, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def helper(self, *args):
+        return self.run_helper(*args, STUB_REAL_GIT=self.repo, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+    def snapshot_git(self):
+        return self.helper("snapshot")["git"]
+
+    def test_lists_every_untracked_file_and_commits_exactly_it(self):
+        self.write("dot_a", "a2\n")
+        self.write("private_dot_ssh/private_id_ed25519", "KEY\n")
+        g = self.snapshot_git()
+        self.assertEqual(sorted(d["path"] for d in g["dirty"]), ["dot_a", "private_dot_ssh/private_id_ed25519"])
+        self.assertEqual(self.g("diff", "--cached", "--name-only"), "", "snapshot staged in the real index")
+        r = self.helper("commit-push", g["fingerprint"], "msg")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.g("status", "--porcelain"), "")
+        self.assertEqual(self.g("log", "-1", "--format=%s"), "msg\n")
+        self.assertEqual(self.g("rev-parse", "HEAD"), self.g("rev-parse", "origin/main"))
+
+    def test_content_change_after_the_panel_view_is_refused(self):
+        self.write("dot_a", "a2\n")
+        g = self.snapshot_git()
+        self.write("dot_a", "a3 — not what the panel showed\n")
+        r = self.helper("commit-push", g["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("changed since", r["message"])
+        self.assertEqual(self.g("log", "--format=%s"), "init\n")
+
+    def test_refusal_keeps_the_users_staging(self):
+        self.write("dot_b", "staged only\n")
+        self.g("add", "dot_b")
+        os.remove(os.path.join(self.repo, "dot_b"))      # staged-only version
+        self.write("dot_c", "c\n")
+        self.g("add", "dot_c")                            # plain staged file
+        before = self.g("ls-files", "-s")
+        r = self.helper("commit-push", "0" * 64, "msg")
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.g("ls-files", "-s"), before)
+
+    def test_partially_staged_file_is_refused(self):
+        self.write("dot_a", "staged\n")
+        self.g("add", "dot_a")
+        self.write("dot_a", "working copy\n")
+        before = self.g("ls-files", "-s")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("staged changes", r["message"])
+        self.assertEqual(self.g("ls-files", "-s"), before)
+        self.assertEqual(self.g("log", "--format=%s"), "init\n")
+
+    def test_success_keeps_unrelated_staged_only_entries(self):
+        self.write("dot_b", "staged only\n")
+        self.g("add", "dot_b")
+        os.remove(os.path.join(self.repo, "dot_b"))
+        self.write("dot_a", "a2\n")
+        g = self.snapshot_git()
+        self.assertEqual(sorted((d["code"], d["path"]) for d in g["dirty"]), [("AD", "dot_b"), ("M", "dot_a")])
+        r = self.helper("commit-push", g["fingerprint"], "")
+        self.assertTrue(r["ok"], r)
+        self.assertIn("dot_b", self.g("diff", "--cached", "--name-only"))
+        self.assertEqual(self.g("show", "HEAD:dot_a"), "a2\n")
+
+    def test_glob_like_names_are_literal(self):
+        self.write("dot_star*", "x\n")
+        self.write("dot_starfish", "y\n")
+        g = self.snapshot_git()
+        r = self.helper("commit-push", g["fingerprint"], "msg")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.g("status", "--porcelain"), "")
+
+    def test_no_temporary_index_is_left_behind(self):
+        self.write("dot_a", "a2\n")
+        self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        tmp = os.path.join(self.home, ".local", "state", "x99.pantoufles", "tmp")
+        self.assertEqual(os.listdir(tmp), [])
+        self.assertEqual(stat.S_IMODE(os.stat(tmp).st_mode), 0o700)
+
+
+    def test_non_ascii_partially_staged_file_is_refused(self):
+        self.write("dot_café", "base\n")
+        self.g("add", "dot_café")
+        self.g("commit", "-qm", "café")
+        self.write("dot_café", "staged\n")
+        self.g("add", "dot_café")
+        self.write("dot_café", "working copy\n")
+        before = self.g("ls-files", "-s")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("staged changes", r["message"])
+        self.assertEqual(self.g("ls-files", "-s"), before)
+
+    def test_snapshot_writes_nothing_to_the_repo(self):
+        self.write("dot_new", "x" * 100000)
+        objects = lambda: sorted(os.path.relpath(os.path.join(d, f), self.repo)
+                                 for d, _, fs in os.walk(os.path.join(self.repo, ".git", "objects")) for f in fs)
+        before = objects()
+        self.snapshot_git()
+        self.snapshot_git()
+        self.assertEqual(objects(), before)
+
+    def test_hook_that_changes_the_commit_stops_the_push(self):
+        hook = os.path.join(self.repo, ".git", "hooks", "pre-commit")
+        with open(hook, "w") as f:
+            f.write('#!/bin/sh\necho hooked > dot_hook\ngit add dot_hook\n')
+        os.chmod(hook, 0o755)
+        self.write("dot_a", "a2\n")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("not pushed", r["message"])
+        self.assertNotEqual(self.g("rev-parse", "HEAD"), self.g("rev-parse", "origin/main"))
+        # the real index matches what was actually committed (dot_hook included)
+        self.assertEqual(self.g("diff", "--cached", "--name-only"), "")
+
+    def test_held_index_lock_refuses_before_committing(self):
+        self.write("dot_a", "a2\n")
+        fp = self.snapshot_git()["fingerprint"]
+        open(os.path.join(self.repo, ".git", "index.lock"), "w").close()
+        r = self.helper("commit-push", fp, "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("index.lock", r["message"])
+        self.assertEqual(self.g("log", "--format=%s"), "init\n")
+
+    def test_stale_temp_files_are_removed(self):
+        tmp = os.path.join(self.home, ".local", "state", "x99.pantoufles", "tmp")
+        os.makedirs(tmp, mode=0o700, exist_ok=True)
+        os.chmod(os.path.join(self.home, ".local", "state", "x99.pantoufles"), 0o700)
+        dead = subprocess.Popen(["true"]); dead.wait()
+        stale = os.path.join(tmp, "index-%d-abcdef" % dead.pid)
+        open(stale, "w").close()
+        self.write("dot_a", "a2\n")
+        self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertFalse(os.path.exists(stale))
+
+
+    def test_commits_not_made_here_are_not_pushed(self):
+        self.write("dot_a", "made in a terminal\n")
+        self.g("commit", "-qam", "outside")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "")
+        self.assertFalse(r["ok"])
+        self.assertIn("not made from this panel", r["message"])
+        self.assertNotEqual(self.g("rev-parse", "HEAD"), self.g("rev-parse", "origin/main"))
+
+    def test_hook_changed_commit_is_not_pushed_on_the_next_click_either(self):
+        self.test_hook_that_changes_the_commit_stops_the_push()
+        os.remove(os.path.join(self.repo, ".git", "hooks", "pre-commit"))
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "")
+        self.assertFalse(r["ok"])
+        self.assertNotEqual(self.g("rev-parse", "HEAD"), self.g("rev-parse", "origin/main"))
+
+    def test_a_failed_push_can_be_retried_from_the_panel(self):
+        self.write("dot_a", "a2\n")
+        fp = self.snapshot_git()["fingerprint"]
+        self.g("remote", "set-url", "origin", os.path.join(self.tmp.name, "missing.git"))
+        r = self.helper("commit-push", fp, "msg")
+        self.assertFalse(r["ok"])
+        self.g("remote", "set-url", "origin", self.remote)
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.g("rev-parse", "HEAD"), self.g("rev-parse", "origin/main"))
+
+    def test_nested_repository_is_refused(self):
+        nested = os.path.join(self.repo, "dot_vim")
+        os.makedirs(nested)
+        self.g("init", "-q", cwd=nested)
+        with open(os.path.join(nested, "x"), "w") as f:
+            f.write("x")
+        self.g("add", "x", cwd=nested)
+        self.g("commit", "-qm", "n", cwd=nested)
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("nested", r["message"])
+
+    def test_growing_file_is_not_fingerprinted(self):
+        h = AuditTest.helper(self)
+        path = os.path.join(self.repo, "dot_log")
+        with open(path, "w") as f:
+            f.write("x" * 10)
+        real = os.lstat
+        h.os.lstat = lambda p, *a, **k: os.stat_result((st := real(p)).__reduce__()[1][0][:6] + (2,) + st.__reduce__()[1][0][7:]) if p == path else real(p, *a, **k)
+        try:
+            self.assertIsNone(h.content_fingerprint(self.repo, [{"path": "dot_log", "code": "??", "orig": ""}]))
+        finally:
+            h.os.lstat = real
 
 
 def load_helper():

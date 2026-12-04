@@ -36,7 +36,11 @@ lets you read each diff, and decide file by file — or all at once when you're 
 - **Dotfiles repo**: branch, ahead/behind, every uncommitted file, **Pull**
   (`git pull --rebase --autostash`) and **Commit & push** with an optional message
   (an automatic one otherwise), plus one-click lazygit. Commit & push commits exactly the files
-  listed on screen and refuses if that list changed since. A pull that conflicts is undone
+  listed on screen (every one is listed; scroll for more than eight), as they were when listed: it
+  refuses if any of them changed since, keeps whatever you staged yourself elsewhere, and never
+  commits submodule or nested-repository changes. It only pushes commits made and checked from
+  the panel; anything else waiting to be pushed goes through lazygit (including panel commits
+  that a later pull rebased, since they get new hashes). A pull that conflicts is undone
   and its cause shown; if only your uncommitted changes conflict with it, they stay in the
   stash and the panel says so. While the repo is mid-rebase or mid-merge, the panel changes
   nothing.

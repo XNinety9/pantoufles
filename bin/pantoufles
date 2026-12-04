@@ -27,6 +27,7 @@ import os
 import re
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -182,9 +183,9 @@ def run(args, timeout=60, limit=STDOUT_LIMIT, extra_env=None):
     return capture(args, timeout=timeout, limit=limit, extra_env=extra_env)[:3]
 
 
-def run_complete(args, timeout=60, limit=STDOUT_LIMIT):
+def run_complete(args, timeout=60, limit=STDOUT_LIMIT, extra_env=None):
     """Like run(), but refuse output that was cut by the capture limit."""
-    code, out, err, truncated = capture(args, timeout=timeout, limit=limit)
+    code, out, err, truncated = capture(args, timeout=timeout, limit=limit, extra_env=extra_env)
     if truncated:
         raise Truncated("%s produced more output than Pantoufles reads (%d MiB)"
                         % (" ".join(args[-2:]), limit >> 20))
@@ -568,7 +569,7 @@ def git_status():
     """Branch header and tracked entries; untracked files come from
     preview_commit, which lists what a commit would actually record."""
     return run_complete([CHEZMOI, "--no-tty", "git", "--", "status", "--porcelain=v2", "-z", "--branch",
-                         "--untracked-files=all"], timeout=30)
+                         "--untracked-files=all"], timeout=30, extra_env={"GIT_OPTIONAL_LOCKS": "0"})
 
 
 def git_toplevel():
@@ -591,7 +592,7 @@ def repo_fingerprint():
 def clean_stale_tmp(dfd):
     """Drop temp files left by a helper that was killed (pid gone)."""
     for name in os.listdir(dfd):
-        m = re.match(r"^(?:index|paths)-(\d+)-[0-9a-f]+(?:\.lock)?$", name)
+        m = re.match(r"^(?:index|paths|new)-(\d+)-[0-9a-f]+(?:\.base)?(?:\.lock)?$", name)
         if not m:
             continue
         try:
@@ -615,50 +616,60 @@ def git_dir():
     return gitdir
 
 
+def copy_private(src, dfd, name):
+    """Copy the file at `src` (if any) to a new private file `name` in dfd.
+    Returns False, creating nothing, when `src` doesn't exist."""
+    try:
+        sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    try:
+        st = os.fstat(sfd)
+        ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      0o600, dir_fd=dfd)
+        try:
+            while True:
+                chunk = os.read(sfd, 1 << 16)
+                if not chunk:
+                    break
+                write_all(ofd, chunk)
+            # Keep the index's mtime: git compares it with each entry's to
+            # spot files changed in the same second (racy git); a fresh
+            # mtime would make those look unchanged.
+            os.utime(ofd, ns=(st.st_atime_ns, st.st_mtime_ns))
+        finally:
+            os.close(ofd)
+    finally:
+        os.close(sfd)
+    return True
+
+
 def preview_commit():
     """Stage everything into a private copy of the index, never the real one.
 
     Returns (index_path, changes): the temporary index (to commit from, then
-    drop_index) and the changes it records against HEAD. The real index —
-    including anything the user staged — is left as it is.
+    drop_index) and the changes it records against HEAD. index_path + ".base"
+    keeps the real index as it was, to tell later whether the user changed
+    it meanwhile. The real index — including anything the user staged — is
+    left as it is.
     """
     gitdir = git_dir()
     dfd = private_tree(PLUGIN_ID, "tmp")
     clean_stale_tmp(dfd)
     name = "index-%d-%s" % (os.getpid(), os.urandom(6).hex())
-    try:
-        ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                      0o600, dir_fd=dfd)
-        has_index = False
-        try:
-            try:
-                sfd = os.open(os.path.join(gitdir, "index"), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            except FileNotFoundError:
-                sfd = None
-            if sfd is not None:
-                try:
-                    while True:
-                        chunk = os.read(sfd, 1 << 16)
-                        if not chunk:
-                            break
-                        write_all(ofd, chunk)
-                        has_index = True
-                finally:
-                    os.close(sfd)
-        finally:
-            os.close(ofd)
-        if not has_index:
-            os.unlink(name, dir_fd=dfd)  # git starts an empty index itself
-    finally:
-        os.close(dfd)
     path = os.path.join(STATE_DIR, "tmp", name)
     try:
+        try:
+            if copy_private(os.path.join(gitdir, "index"), dfd, name + ".base"):
+                copy_private(path + ".base", dfd, name)
+        finally:
+            os.close(dfd)
         e = index_env(path)
         code, out, err = git("add", "-A", timeout=120, extra_env=e)
         if code != 0:
             raise RuntimeError(git_error(err, out))
         code, raw, err, cut = capture([CHEZMOI, "--no-tty", "git", "--", "diff", "--cached", "--no-renames",
-                                       "--full-index", "--raw", "-z"], timeout=60, extra_env=e)
+                                       "--full-index", "--no-abbrev", "--raw", "-z"], timeout=60, extra_env=e)
         if code != 0 or cut:
             raise RuntimeError(git_error(err, raw) if code else "too many changes to list")
         return path, parse_raw(raw)
@@ -668,11 +679,11 @@ def preview_commit():
 
 
 def index_env(path):
-    return {"GIT_INDEX_FILE": path, "GIT_LITERAL_PATHSPECS": "1"}
+    return {"GIT_INDEX_FILE": path, "GIT_LITERAL_PATHSPECS": "1", "GIT_OPTIONAL_LOCKS": "0"}
 
 
 def drop_index(path):
-    for p in (path, path + ".lock"):
+    for p in (path, path + ".lock", path + ".base", path + ".base.lock"):
         try:
             os.unlink(p)
         except FileNotFoundError:
@@ -1301,6 +1312,7 @@ def commit_push(expected, message_arg):
         shown = {e["path"] for e in entries} | {e["orig"] for e in entries if e["orig"]}
         split = {e["path"] for e in entries if e["staged"] and e["worktree"] and e["code"] != "UU"}
         index, changes = preview_commit()
+        base = index + ".base"
         try:
             names = [c[3] for c in changes]
             if set(names) - shown:
@@ -1323,39 +1335,87 @@ def commit_push(expected, message_arg):
                 if code != 0:
                     return False, git_error(err, out)
                 committed = True
+            if committed:
+                # Verify the commit before touching anything else: a commit a
+                # hook changed is neither synced into the real index nor pushed.
+                # Name the commit once and use that id from here on, so a commit
+                # made meanwhile by something else is never taken for it.
+                code, made, _ = git("rev-parse", "--verify", "-q", "HEAD^{commit}", timeout=20)
+                made = made.strip()
+                code2, made_tree, _ = git("rev-parse", "--verify", "-q", made + "^{tree}", timeout=20) \
+                    if code == 0 and re.fullmatch(r"[0-9a-f]{40,64}", made) else (1, "", "")
+                if code2 != 0 or made_tree.strip() != tree.strip():
+                    return False, ("a commit hook changed the commit — committed but not pushed, "
+                                   "and the index left as it was; check it in lazygit")
+                remember_commit(made)
+                code, done, _ = git("diff-tree", "-r", "--root", "--no-commit-id", "--name-only", "-z", made,
+                                    timeout=60)
+                paths = [p for p in done.split("\0") if p]
+                left = sync_index(gitdir, base, paths) if code == 0 else len(paths)
+                if left:
+                    note = ("committed; %d committed file(s) left as they were in the index "
+                            "(staged meanwhile, or the index was busy) — check them in lazygit" % left)
         finally:
             drop_index(index)
-        if committed:
-            code, done, _ = git("diff-tree", "-r", "--root", "--no-commit-id", "--name-only", "-z", "HEAD",
-                                timeout=60)
-            paths = [p for p in done.split("\0") if p]
-            if code != 0 or not sync_index(paths):
-                note = ("committed; the index still shows the old version of %d file(s) — "
-                        "run git reset -q HEAD -- <those files>" % len(paths))
-            code, head_tree, _ = git("rev-parse", "HEAD^{tree}", timeout=20)
-            if head_tree.strip() != tree.strip():
-                # A commit hook changed what was committed: don't publish
-                # something the panel never showed.
-                return False, "a commit hook changed the commit — committed but not pushed; check it in lazygit"
-            code, head, _ = git("rev-parse", "HEAD", timeout=20)
-            if code == 0:
-                remember_commit(head.strip())
-    code, gout, _ = git("status", "--porcelain=v2", "-z", "--branch", "--untracked-files=no")
-    info = parse_git(gout) if code == 0 else {"upstream": "", "ahead": 0}
-    if not info["upstream"]:
+    target = push_target()
+    if target is None:
+        code, gout, _ = git("status", "--porcelain=v2", "-z", "--branch", "--untracked-files=no",
+                            extra_env={"GIT_OPTIONAL_LOCKS": "0"})
+        if code == 0 and parse_git(gout)["upstream"] or push_configured():
+            return False, ("%s; the upstream isn't a branch of a named remote — push from lazygit"
+                           % ("committed" if committed else "nothing pushed"))
         return committed, note or ("committed; no upstream to push to" if committed else "nothing to commit")
-    if info["ahead"] == 0:
-        return True, note or ("committed" if committed else "nothing to push")
+    remote, dest, upstream = target
+    code, head, _ = git("rev-parse", "--verify", "-q", "HEAD^{commit}", timeout=20)
+    head = head.strip()
+    if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", head):
+        return False, "can't read HEAD — push from lazygit"
     # Only push commits this panel made and checked: anything else ahead
     # (made elsewhere, or changed by a hook) was never shown here.
-    code, ahead, _ = git("rev-list", "@{upstream}..HEAD", timeout=30)
+    code, ahead, _ = git("rev-list", "%s..%s" % (upstream, head), timeout=30)
+    if code == 0 and not ahead.split():
+        return True, note or ("committed" if committed else "nothing to push")
     known = set(known_commits())
     unknown = [c for c in ahead.split() if c not in known] if code == 0 else ["?"]
     if unknown:
         return False, ("%s; %d local commit(s) not made from this panel — push them from lazygit"
-                           % ("committed" if committed else "nothing pushed", len(unknown)))
-    code, out, err = git("push", timeout=120)
+                       % ("committed" if committed else "nothing pushed", len(unknown)))
+    # Push exactly the verified commit to the upstream branch, whatever
+    # push.default, remote.*.push, pushRemote or followTags say.
+    code, out, err = git("push", "--no-follow-tags", "--recurse-submodules=no", "--", remote,
+                         "%s:%s" % (head, dest), timeout=120)
     return code == 0, note if code == 0 else git_error(err, out)
+
+
+def push_configured():
+    """True when the current branch names an upstream at all."""
+    code, ref, _ = git("symbolic-ref", "-q", "HEAD", timeout=20)
+    ref = ref.strip()
+    if code != 0 or not ref.startswith("refs/heads/"):
+        return False
+    code, remote, _ = git("config", "--get", "branch.%s.remote" % ref[len("refs/heads/"):], timeout=20)
+    return code == 0 and bool(remote.strip())
+
+
+def push_target():
+    """(remote, destination ref, upstream commit) for the current branch, or
+    None when it has no upstream branch on a named remote."""
+    code, ref, _ = git("symbolic-ref", "-q", "HEAD", timeout=20)
+    ref = ref.strip()
+    if code != 0 or not ref.startswith("refs/heads/"):
+        return None
+    branch = ref[len("refs/heads/"):]
+    code, remote, _ = git("config", "--get", "branch.%s.remote" % branch, timeout=20)
+    code2, dest, _ = git("config", "--get", "branch.%s.merge" % branch, timeout=20)
+    remote, dest = remote.strip(), dest.strip()
+    if code or code2 or not remote or remote == "." or remote.startswith("-") or \
+            not dest.startswith("refs/heads/") or not valid_target(dest):
+        return None
+    code, up, _ = git("rev-parse", "--verify", "-q", "@{upstream}^{commit}", timeout=20)
+    up = up.strip()
+    if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", up):
+        return None
+    return remote, dest, up
 
 
 COMMITS_FILE = "commits"
@@ -1403,28 +1463,101 @@ def remember_commit(sha):
         os.close(fd)
 
 
-def sync_index(paths):
-    """After a commit from a private index, set the real index entries of
-    the committed paths to HEAD; other entries stay as the user left them."""
-    if not paths:
-        return True
-    dfd = private_tree(PLUGIN_ID, "tmp")
+def write_pathspec(dfd, paths):
+    """NUL-separated literal pathspec file in the private tmp dir; returns its name."""
     name = "paths-%d-%s" % (os.getpid(), os.urandom(6).hex())
+    ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                  0o600, dir_fd=dfd)
     try:
-        ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                      0o600, dir_fd=dfd)
-        try:
-            write_all(ofd, "".join(p + "\0" for p in paths).encode("utf-8", "surrogateescape"))
-        finally:
-            os.close(ofd)
-        code, _, _ = git("reset", "-q", "--pathspec-from-file=" + os.path.join(STATE_DIR, "tmp", name),
-                         "--pathspec-file-nul", "HEAD", timeout=60, extra_env={"GIT_LITERAL_PATHSPECS": "1"})
-        return code == 0
+        write_all(ofd, "".join(p + "\0" for p in paths).encode("utf-8", "surrogateescape"))
     finally:
+        os.close(ofd)
+    return name
+
+
+def index_entries(extra_env):
+    """{path: [mode sha stage, …]} of an index (stat data left out), or None."""
+    code, out, _, cut = capture([CHEZMOI, "--no-tty", "git", "--", "ls-files", "--stage", "-z"],
+                                timeout=60, limit=FINGERPRINT_MAX_BYTES, extra_env=extra_env)
+    if code != 0 or cut:
+        return None
+    entries = {}
+    for rec in out.split("\0"):
+        if rec:
+            meta, _, path = rec.partition("\t")
+            entries.setdefault(path, []).append(meta)
+    return entries
+
+
+def sync_index(gitdir, base, paths):
+    """After a verified commit from a private index, set the real index
+    entries of the committed paths to HEAD — only those the user hasn't
+    changed since the commit started (compared with `base`, the copy taken
+    then). Holds git's own index.lock throughout, so no other git command
+    writes the index in between, and replaces the index atomically.
+    Returns how many committed paths were left as they are."""
+    if not paths:
+        return 0
+    before = index_entries(index_env(base))
+    if before is None:
+        return len(paths)
+    real = os.path.join(gitdir, "index")
+    lock = real + ".lock"
+    try:
+        mode = os.lstat(real).st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644
+    try:
+        lfd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return len(paths)  # another git command is using the index
+    done = False
+    dfd = private_tree(PLUGIN_ID, "tmp")
+    name = "new-%d-%s" % (os.getpid(), os.urandom(6).hex())
+    new = os.path.join(STATE_DIR, "tmp", name)
+    spec = None
+    try:
+        now = index_entries({"GIT_OPTIONAL_LOCKS": "0"})
+        if now is None:
+            return len(paths)
+        same = [p for p in paths if before.get(p) == now.get(p)]
+        if not same:
+            return len(paths)
+        copy_private(real, dfd, name)
+        spec = write_pathspec(dfd, same)
+        code, _, _ = git("reset", "-q", "--pathspec-from-file=" + os.path.join(STATE_DIR, "tmp", spec),
+                         "--pathspec-file-nul", "HEAD", timeout=60, extra_env=index_env(new))
+        if code != 0:
+            return len(paths)
+        sfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
         try:
-            os.unlink(name, dir_fd=dfd)
-        except FileNotFoundError:
-            pass
+            st = os.fstat(sfd)
+            while True:
+                chunk = os.read(sfd, 1 << 16)
+                if not chunk:
+                    break
+                write_all(lfd, chunk)
+        finally:
+            os.close(sfd)
+        os.fchmod(lfd, mode)
+        os.utime(lfd, ns=(st.st_atime_ns, st.st_mtime_ns))  # same racy-git reference as git wrote
+        os.fsync(lfd)
+        os.rename(lock, real)
+        done = True
+        return len(paths) - len(same)
+    finally:
+        os.close(lfd)
+        if not done:
+            try:
+                os.unlink(lock)
+            except FileNotFoundError:
+                pass
+        for n in (name, name + ".lock", spec):
+            if n:
+                try:
+                    os.unlink(n, dir_fd=dfd)
+                except FileNotFoundError:
+                    pass
         os.close(dfd)
 
 
@@ -1443,8 +1576,16 @@ def emit(text):
         pass  # the panel went away; nothing to report to
 
 
+def _stop(signum, frame):
+    # Turn SIGTERM/SIGHUP into an exit that runs `finally` blocks, so a held
+    # .git/index.lock, temp files and child process groups are cleaned up.
+    raise SystemExit(128 + signum)
+
+
 def main(argv):
     global _deadline
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _stop)
     if not argv:
         print(__doc__.strip(), file=sys.stderr)
         return 2

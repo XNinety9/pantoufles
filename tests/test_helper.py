@@ -89,8 +89,19 @@ elif cmd == "git":
     elif g[:2] == ["diff", "--cached"]:
         print("dot_zshrc")
         if os.environ.get("STUB_EXTRA_STAGED"): print("private_dot_ssh/private_id_ed25519")
-    elif g[:1] == ["write-tree"] or g[:2] == ["rev-parse", "HEAD^{tree}"]:
+    elif g[:1] == ["write-tree"] or (g[:1] == ["rev-parse"] and g[-1].endswith("^{tree}")):
         print("t" * 40)
+    elif g[:1] == ["symbolic-ref"]:
+        print("refs/heads/main")
+    elif g[:2] == ["config", "--get"]:
+        print({"branch.main.remote": os.environ.get("STUB_REMOTE", "origin"),
+               "branch.main.merge": "refs/heads/main"}.get(g[2], ""))
+    elif g[-1:] == ["@{upstream}^{commit}"]:
+        print("1" * 40)
+    elif g[-1:] in (["HEAD"], ["HEAD^{commit}"]) and g[:1] == ["rev-parse"]:
+        print("2" * 40)
+    elif g[:1] == ["rev-list"]:
+        print("2" * 40)
     elif g[:1] == ["rev-parse"]:
         if os.environ.get("STUB_REVPARSE") == "fail":
             sys.stderr.write("fatal: unable to read index\\n"); sys.exit(128)
@@ -269,7 +280,14 @@ class HelperTest(StubCase):
         commit = [c for c in calls if c.startswith("git -- commit -q -m")]
         self.assertEqual(len(commit), 1)
         self.assertRegex(commit[0], r"Update dot_zshrc")
-        self.assertIn("git -- push", calls)
+        self.assertIn("git -- push --no-follow-tags --recurse-submodules=no -- origin %s:refs/heads/main"
+                      % ("2" * 40), calls)
+
+    def test_push_never_uses_a_local_upstream(self):
+        fp = self.run_helper("snapshot")["git"]["fingerprint"]
+        r = self.run_helper("commit-push", fp, "", STUB_REMOTE=".")
+        self.assertFalse(r["ok"])
+        self.assertFalse(any(c.startswith("git -- push") for c in self.calls()))
 
 
 class BudgetTest(StubCase):
@@ -1002,7 +1020,7 @@ class CommitIndexTest(StubCase):
         r = self.helper("commit-push", g["fingerprint"], "")
         self.assertTrue(r["ok"], r)
         self.assertIn("dot_b", self.g("diff", "--cached", "--name-only"))
-        self.assertEqual(self.g("show", "HEAD:dot_a"), "a2\n")
+        self.assertEqual(self.g("show", "HEAD:dot_a"), "a2\n", (r, self.g("log", "--oneline", "--all"), self.g("status", "--short")))
 
     def test_glob_like_names_are_literal(self):
         self.write("dot_star*", "x\n")
@@ -1048,12 +1066,48 @@ class CommitIndexTest(StubCase):
             f.write('#!/bin/sh\necho hooked > dot_hook\ngit add dot_hook\n')
         os.chmod(hook, 0o755)
         self.write("dot_a", "a2\n")
+        before = self.g("ls-files", "-s")
         r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
         self.assertFalse(r["ok"])
         self.assertIn("not pushed", r["message"])
         self.assertNotEqual(self.g("rev-parse", "HEAD"), self.g("rev-parse", "origin/main"))
-        # the real index matches what was actually committed (dot_hook included)
-        self.assertEqual(self.g("diff", "--cached", "--name-only"), "")
+        # verified before syncing: the real index is left exactly as it was
+        self.assertEqual(self.g("ls-files", "-s"), before)
+
+    def test_staging_done_while_committing_is_kept(self):
+        # The hook leaves the commit alone but stages another version of
+        # dot_a in the real index, as a user could from a terminal.
+        hook = os.path.join(self.repo, ".git", "hooks", "pre-commit")
+        with open(hook, "w") as f:
+            f.write('#!/bin/sh\nb=$(echo other | git hash-object -w --stdin)\n'
+                    'GIT_INDEX_FILE=.git/index git update-index --cacheinfo 100644,"$b",dot_a\n')
+        os.chmod(hook, 0o755)
+        self.write("dot_a", "a2\n")
+        self.write("dot_c", "c\n")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertTrue(r["ok"], r)
+        self.assertIn("1 committed file", r["message"])
+        self.assertEqual(self.g("rev-parse", "HEAD"), self.g("rev-parse", "origin/main"))
+        staged = self.g("ls-files", "-s", "dot_a").split()[1]
+        self.assertEqual(staged, self.g("rev-parse", ":dot_a").strip())
+        self.assertEqual(self.g("cat-file", "-p", staged), "other\n")
+        # the other committed path is synced to HEAD
+        self.assertEqual(self.g("diff", "--cached", "--name-only", "--", "dot_c"), "")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "index.lock")))
+
+    def test_push_ignores_push_configuration(self):
+        self.g("config", "remote.origin.push", "refs/heads/main:refs/heads/elsewhere")
+        self.g("config", "push.followTags", "true")
+        self.g("config", "push.default", "matching")
+        self.g("config", "branch.main.pushRemote", "nowhere")
+        self.g("branch", "side")
+        self.g("tag", "-a", "-m", "t", "v9")
+        self.write("dot_a", "a2\n")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertTrue(r["ok"], r)
+        refs = self.g("for-each-ref", "--format=%(refname)", cwd=self.remote).split()
+        self.assertEqual(refs, ["refs/heads/main"])
+        self.assertEqual(self.g("rev-parse", "main", cwd=self.remote), self.g("rev-parse", "HEAD"))
 
     def test_held_index_lock_refuses_before_committing(self):
         self.write("dot_a", "a2\n")

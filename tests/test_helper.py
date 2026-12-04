@@ -95,7 +95,7 @@ elif cmd == "git":
         print("t" * 40)
     elif g[:1] == ["symbolic-ref"]:
         print("refs/heads/main")
-    elif g[:1] == ["config"]:
+    elif g[:1] == ["config"] and g[1:2] != ["--type=bool"]:
         v = {"branch.main.remote": os.environ.get("STUB_REMOTE", "origin"),
              "branch.main.merge": "refs/heads/main",
              "remote.origin.url": "https://u:secret@example.invalid/dots.git",
@@ -112,6 +112,10 @@ elif cmd == "git":
         print("%s\trefs/heads/main" % ("1" * 40))
     elif g[:1] in (["cat-file"], ["merge-base"]):
         pass
+    elif g[:2] == ["config", "--type=bool"]:
+        print("false")
+    elif g[:2] == ["rev-parse", "--is-shallow-repository"]:
+        print("false")
     elif g[-1:] == ["refs/remotes/origin/main^{commit}"]:
         print("1" * 40)
     elif g[-1:] in (["HEAD"], ["HEAD^{commit}"]) and g[:1] == ["rev-parse"]:
@@ -298,9 +302,9 @@ class HelperTest(StubCase):
         commit = [c for c in calls if c.startswith("git -- commit -q -m")]
         self.assertEqual(len(commit), 1)
         self.assertRegex(commit[0], r"Update dot_zshrc")
-        self.assertIn("git -- push --no-follow-tags --recurse-submodules=no "
-                      "--force-with-lease=refs/heads/main:%s -- https://u:secret@example.invalid/dots.git "
-                      "%s:refs/heads/main" % ("1" * 40, "2" * 40), calls)
+        self.assertIn("git -- push --no-follow-tags --recurse-submodules=no -- "
+                      "https://u:secret@example.invalid/dots.git %s:refs/heads/main" % ("2" * 40), calls)
+        self.assertFalse(any("force" in c for c in calls))
 
     def test_push_never_uses_a_local_upstream(self):
         g = self.run_helper("snapshot", STUB_REMOTE=".")["git"]
@@ -1199,6 +1203,49 @@ class CommitIndexTest(StubCase):
         time.sleep(3)
         self.assertEqual(self.g("log", "--format=%s"), "init\n")
         self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "index.lock")))
+
+    def test_replacement_refs_cannot_hide_history(self):
+        # H (not made by the panel) sits under P (made by the panel). A
+        # replacement grafting P onto the remote tip would hide H from the
+        # local view, while a push would still send it.
+        base = self.g("rev-parse", "HEAD").strip()
+        self.write("dot_a", "hidden\n")
+        self.g("commit", "-qam", "hidden")
+        self.write("dot_b", "b\n")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertIn("not made from this panel", r["message"])  # P committed, not pushed
+        self.g("replace", "--graft", "HEAD", base)
+        self.assertEqual(self.g("rev-list", "%s..HEAD" % base).split(), [self.g("rev-parse", "HEAD").strip()])
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "")
+        self.assertFalse(r["ok"])
+        self.assertIn("not made from this panel", r["message"])
+        self.assertEqual(self.g("log", "--format=%s", "main", cwd=self.remote), "init\n")
+
+    def test_redirects_stay_off_even_with_url_specific_config(self):
+        url = "https://example.invalid/dots.git"
+        self.g("config", "http.followRedirects", "true")
+        self.g("config", "http.https://example.invalid/.followRedirects", "true")
+        self.g("config", "http.%s.followRedirects" % url, "true")
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("pantoufles_mod", HELPER)
+        spec = importlib.util.spec_from_loader("pantoufles_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        e = dict(self.genv, **mod.no_redirect_env(url))
+        out = subprocess.run(["git", "config", "--type=bool", "--get-urlmatch", "http.followRedirects", url],
+                             cwd=self.repo, env=e, capture_output=True, text=True).stdout
+        self.assertEqual(out.strip(), "false")
+        # and the push itself still works on a normal remote
+        self.write("dot_a", "a2\n")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertTrue(r["ok"], r)
+
+    def test_shallow_history_is_not_pushed(self):
+        open(os.path.join(self.repo, ".git", "shallow"), "w").write(self.g("rev-parse", "HEAD"))
+        self.write("dot_a", "a2\n")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("shallow", r["message"])
 
     def test_push_destination_changed_after_snapshot_refuses(self):
         fork = os.path.join(self.tmp.name, "fork.git")

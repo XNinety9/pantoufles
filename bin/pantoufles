@@ -90,6 +90,9 @@ class Truncated(RuntimeError):
 def env():
     e = dict(os.environ)
     e["GIT_TERMINAL_PROMPT"] = "0"
+    # The history git shows is the history it transfers: no replacement
+    # objects (refs/replace) anywhere in the helper.
+    e["GIT_NO_REPLACE_OBJECTS"] = "1"
     e.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=10")
     e["PAGER"] = "cat"
     e["GIT_PAGER"] = "cat"
@@ -1388,6 +1391,11 @@ def commit_push(expected, message_arg, push_token=""):
     # Only push commits this panel made and checked, counted against the
     # branch as it is right now at the very URL the push goes to (not the
     # remote-tracking ref, which comes from the fetch URL).
+    # Grafts and a shallow history make git's view of the graph differ
+    # from what a push transfers; replacements are already off (env()).
+    if os.path.lexists(os.path.join(git_dir(), "info", "grafts")) or \
+            git_out("rev-parse", "--is-shallow-repository") != "false":
+        return False, "%s; grafted or shallow history — push from lazygit" % done_text
     url = target["url"]
     tip, err = remote_tip(url, target["dest"])
     if err:
@@ -1411,11 +1419,13 @@ def commit_push(expected, message_arg, push_token=""):
     # Exactly the verified commit, to the destination shown, whatever
     # push.default, remote.*.push or followTags say.
     # To the URL just checked (not the remote name, whose URL git would
-    # resolve again), with --force-with-lease so the branch must still be
-    # at the checked tip.
-    code, out, err = git("push", "--no-follow-tags", "--recurse-submodules=no",
-                         "--force-with-lease=%s:%s" % (target["dest"], tip), "--", url,
-                         "%s:%s" % (head, target["dest"]), timeout=120)
+    # resolve again), no redirects, and fast-forward only: a plain refspec
+    # without "+" or any force option, so if the branch moved to something
+    # this commit doesn't contain, the remote rejects the push.
+    if not redirects_off(url):
+        return False, "%s; redirects can't be turned off for this URL — push from lazygit" % done_text
+    code, out, err = git("push", "--no-follow-tags", "--recurse-submodules=no", "--", url,
+                         "%s:%s" % (head, target["dest"]), timeout=120, extra_env=no_redirect_env(url))
     return code == 0, note if code == 0 else git_error(err, out)
 
 
@@ -1485,9 +1495,39 @@ def rewritten(url):
     return False
 
 
+def no_redirect_env(url):
+    """http.followRedirects=false for this command only, both plain and for
+    this exact URL (a URL-specific setting would otherwise win), so the
+    endpoint that answers the ref query is the one that receives the push."""
+    try:
+        n = max(0, int(os.environ.get("GIT_CONFIG_COUNT", "0")))
+    except ValueError:
+        n = 0
+    e = {"GIT_CONFIG_COUNT": str(n + 2)}
+    for i, key in enumerate(("http.followRedirects", "http.%s.followRedirects" % url)):
+        e["GIT_CONFIG_KEY_%d" % (n + i)] = key
+        e["GIT_CONFIG_VALUE_%d" % (n + i)] = "false"
+    return e
+
+
+def redirects_off(url):
+    """Check, rather than assume, that git won't follow redirects for url.
+    Only HTTP(S) redirects; remote helpers (`<transport>::…`) are refused
+    since what they connect to can't be checked."""
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*::", url):
+        return False
+    if not re.match(r"^https?://", url, re.I):
+        return True  # ssh, git, file, scp-like or a path: no redirects
+    code, out, _ = git("config", "--type=bool", "--get-urlmatch", "http.followRedirects", url,
+                       timeout=20, extra_env=no_redirect_env(url))
+    return code == 0 and out.strip() == "false"
+
+
 def remote_tip(url, dest):
     """(commit or "", error) of `dest` at `url`, asked over the network."""
-    code, out, err = git("ls-remote", "--refs", "--", url, dest, timeout=60)
+    if not redirects_off(url):
+        return "", "redirects can't be turned off for this URL"
+    code, out, err = git("ls-remote", "--refs", "--", url, dest, timeout=60, extra_env=no_redirect_env(url))
     if code != 0:
         return "", git_error(err, out)
     for line in out.splitlines():

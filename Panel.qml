@@ -146,7 +146,8 @@ Panel {
 
   function askConfirm(verb, target) {
     if (cz.busy || !confirmDialog) return
-    if ((verb === "apply-all" || verb === "readd-all") && cz.count === 0) return
+    if (verb === "apply-all" && cz.applyCount === 0) return
+    if (verb === "readd-all" && cz.keepCount === 0) return
     pendingConfirm = verb
     pendingTarget = target || ""
     confirmDialog.selectedIndex = 1
@@ -163,15 +164,17 @@ Panel {
   }
 
   function confirmMessage() {
-    if (pendingConfirm === "apply-all") return strings.tn("confirm.applyAll", cz.count).arg(Commons.I18n.formatNumber(cz.count))
-    if (pendingConfirm === "readd-all") return strings.tn("confirm.readdAll", cz.count).arg(Commons.I18n.formatNumber(cz.count))
+    if (pendingConfirm === "apply-all") return strings.tn("confirm.applyAll", cz.applyCount).arg(Commons.I18n.formatNumber(cz.applyCount))
+    if (pendingConfirm === "readd-all") return strings.tn("confirm.readdAll", cz.keepCount).arg(Commons.I18n.formatNumber(cz.keepCount))
     if (pendingConfirm === "forget") return strings.t("confirm.forget")
     return ""
   }
 
   function commitPush() {
     if (cz.busy) return
-    cz.run("commit-push", commitMessage.trim())
+    // The fingerprint of the change list on screen: the helper commits
+    // only that exact set.
+    cz.run("commit-push", cz.git ? String(cz.git.fingerprint || "") : "", commitMessage.trim())
   }
 
   Connections {
@@ -835,7 +838,8 @@ Panel {
             visible: !!row.file && !row.file.cut && (row.file.binary || row.file.diff.length === 0)
             width: parent.width
             padding: Style.space(6)
-            text: row.file && row.file.binary ? strings.t("diff.binary")
+            text: row.file && row.file.encrypted ? strings.t("diff.encrypted")
+              : row.file && row.file.binary ? strings.t("diff.binary")
               : (row.file && row.file.kind === "script" ? strings.t("diff.script") : strings.t("diff.none"))
             color: root.dim
             font.family: root.fontFamily

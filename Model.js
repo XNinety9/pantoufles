@@ -34,7 +34,9 @@ function actionsFor(file) {
   if (kind === "missing") return ["apply", "forget", "edit"]
   if (kind === "removed") return ["apply"]
   var list = []
-  if (!file.template) list.push("readd")
+  // Keep mine only when this machine's copy changed (status column 1):
+  // otherwise the difference comes from chezmoi and re-add would undo it.
+  if (!file.template && String(file.status || "").charAt(0) !== " ") list.push("readd")
   list.push("apply", "merge", "edit")
   return list
 }

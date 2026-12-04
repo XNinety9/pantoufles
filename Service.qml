@@ -30,7 +30,13 @@ Item {
   readonly property bool refreshing: snapshotProcess.running
   readonly property bool busy: actionProcess.running
   readonly property int count: files.length + moreFiles
-  readonly property int gitDirty: git && git.dirty ? git.dirty.length : 0
+  readonly property int gitDirty: git ? Number(git.total || (git.dirty ? git.dirty.length : 0)) : 0
+  readonly property string gitOperation: git ? String(git.operation || "") : ""
+  // What Apply all / Keep all mine will act on (the helper decides again).
+  readonly property int applyCount: files.filter(function(f) { return f.kind !== "script" }).length + moreFiles
+  readonly property int keepCount: files.filter(function(f) {
+    return String(f.status || "").charAt(0) !== " " && f.kind !== "missing" && f.kind !== "script"
+  }).length
   readonly property int ahead: git ? Number(git.ahead || 0) : 0
   readonly property int behind: git ? Number(git.behind || 0) : 0
 
@@ -72,12 +78,13 @@ Item {
   }
 
   // verb: apply | readd | forget | apply-all | readd-all | pull | commit-push
-  function run(verb, target) {
+  function run(verb, target, extra) {
     if (actionProcess.running) return false
     runningAction = verb
     runningTarget = target || ""
     var cmd = ["python3", "-I", helper, verb]
     if (target !== undefined && target !== null) cmd.push(String(target))
+    if (extra !== undefined && extra !== null) cmd.push(String(extra))
     actionProcess.command = cmd
     actionProcess.running = true
     return true

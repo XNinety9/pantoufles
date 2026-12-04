@@ -12,22 +12,37 @@ lets you read each diff, and decide file by file — or all at once when you're 
 - **Colored diff per file**, following your theme: `−` is chezmoi's version, `+` is this machine's.
 - **Decide file by file**: the file under the cursor opens its diff; the resolved file leaves the
   list and the next one opens, so a review is just `j`, `s`, `a`…
-  - **Keep mine** — copy this machine's version into chezmoi (`chezmoi re-add`)
+  - **Keep mine** — copy this machine's version into chezmoi (`chezmoi re-add`). Offered only
+    when the file changed on this machine; when the difference comes from chezmoi (a pull, an
+    edit), re-adding would undo it.
   - **Take chezmoi's** — overwrite the local file (`chezmoi apply --force`)
   - **Merge…** — three-way merge in a terminal (`chezmoi merge`)
   - **Edit source…** — open the source file (`chezmoi edit`)
   - **Create it here / Forget** for files chezmoi has but this machine lacks
-- **Bulk actions**: **Keep all mine** (`chezmoi re-add`) and **Apply all** (`chezmoi apply --force`),
-  each behind a confirmation.
-- **Backups**: every apply first copies what it could overwrite or remove — files, links, and
-  whole directories (chezmoi can remove a directory or replace it by a file) — to
-  `~/.local/state/x99.pantoufles/backups/<timestamp>/` (private, `0700`/`0600`; last 20 sets
-  kept). The copy is all or nothing: if it can't be completed (disk full, unsafe directory,
-  more than 512 MiB or 50,000 entries), the partial set is removed and nothing is applied.
-- **Dotfiles repo**: branch, ahead/behind, uncommitted files, **Pull**
+- **Bulk actions**, each behind a confirmation: **Keep all mine** re-adds the files changed on
+  this machine, **Apply all** applies the listed files. Both pass the exact files they list to
+  chezmoi (`--recursive=false`) and refuse a status they can't read in full. **Scripts are never
+  run** from the panel — what they change can't be backed up; run `chezmoi apply` for those.
+- **Backups**, before anything is overwritten or removed:
+  - apply: the local files, links and whole directories (chezmoi can remove a directory or
+    replace it by a file);
+  - Keep mine and Forget: the chezmoi source files they replace or delete, even uncommitted ones
+    (under `chezmoi-source/` in the set).
+
+  Sets go to `~/.local/state/x99.pantoufles/backups/<timestamp>/` (private, `0700`/`0600`; last
+  20 kept). A copy is all or nothing: if it can't be completed (disk nearly full, unsafe
+  directory, more than 512 MiB or 50,000 entries), the partial set is removed and nothing is
+  changed.
+- **Dotfiles repo**: branch, ahead/behind, every uncommitted file, **Pull**
   (`git pull --rebase --autostash`) and **Commit & push** with an optional message
-  (an automatic one otherwise), plus one-click lazygit.
-- Templates (`.tmpl`) and age-encrypted files are labeled. Templates can't be re-added
+  (an automatic one otherwise), plus one-click lazygit. Commit & push commits exactly the files
+  listed on screen and refuses if that list changed since. A pull that conflicts is undone
+  and its cause shown; if only your uncommitted changes conflict with it, they stay in the
+  stash and the panel says so. While the repo is mid-rebase or mid-merge, the panel changes
+  nothing.
+- Templates (`.tmpl`) and age-encrypted files are labeled. Encrypted files show no diff in the
+  panel (chezmoi would show them decrypted); Merge shows them in a terminal. Secrets that
+  templates pull from a password manager aren't detected and do appear in diffs. Templates can't be re-added
   automatically, so they get Merge and Edit source instead of Keep mine.
 - English and French.
 

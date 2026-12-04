@@ -25,18 +25,18 @@
   "done.pull": "Pulled the dotfiles repo",
   "done.commit-push": "Repo synced",
 
-  "confirm.applyAll": { "one": "Overwrite %1 local file with the chezmoi version? A backup is kept.", "other": "Overwrite %1 local files with the chezmoi version? A backup is kept." },
-  "confirm.readdAll": { "one": "Copy %1 local change into chezmoi? Templates are skipped.", "other": "Copy %1 local changes into chezmoi? Templates are skipped." },
-  "confirm.forget": "Stop managing this file with chezmoi? Its source is removed from the repo.",
+  "confirm.applyAll": { "one": "Overwrite %1 local file with the chezmoi version? A backup is kept. Scripts aren't run.", "other": "Overwrite %1 local files with the chezmoi version? A backup is kept. Scripts aren't run." },
+  "confirm.readdAll": { "one": "Copy %1 file changed on this machine into chezmoi? Its chezmoi source is backed up first; templates are skipped.", "other": "Copy %1 files changed on this machine into chezmoi? Their chezmoi sources are backed up first; templates are skipped." },
+  "confirm.forget": "Stop managing this file with chezmoi? Its source is backed up, then removed from the repo.",
 
   "tip.refresh": "Refresh (r)",
   "tip.backups": "Open backups (b)",
   "tip.lazygit": "Open the source repo in lazygit (L)",
 
   "bulk.readdAll": "Keep all mine",
-  "bulk.readdAllTip": "chezmoi re-add — this machine → chezmoi (S)",
+  "bulk.readdAllTip": "chezmoi re-add of the files changed here — this machine → chezmoi (S)",
   "bulk.applyAll": "Apply all",
-  "bulk.applyAllTip": "chezmoi apply — chezmoi → this machine (A)",
+  "bulk.applyAllTip": "chezmoi apply of the listed files, scripts excluded — chezmoi → this machine (A)",
 
   "empty.title": "Your dotfiles match chezmoi",
   "empty.detail": "Nothing to review",
@@ -58,7 +58,8 @@
   "kind.drift": "drift",
 
   "diff.binary": "Binary file — no text diff.",
-  "diff.script": "A script chezmoi would run.",
+  "diff.encrypted": "Encrypted file — its diff isn't shown here. Use Merge to see it.",
+  "diff.script": "A script chezmoi would run. Pantoufles never runs scripts — use chezmoi apply.",
   "diff.none": "No content difference (permissions or state only).",
   "diff.cut": "Diff too large to show here in full — use Merge to see it.",
   "diff.hidden": { "one": "%1 more line not shown — use Merge to see everything", "other": "%1 more lines not shown — use Merge to see everything" },

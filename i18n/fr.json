@@ -25,18 +25,18 @@
   "done.pull": "Dépôt des dotfiles mis à jour",
   "done.commit-push": "Dépôt synchronisé",
 
-  "confirm.applyAll": { "one": "Écraser %1 fichier local avec la version chezmoi ? Une sauvegarde est conservée.", "other": "Écraser %1 fichiers locaux avec la version chezmoi ? Une sauvegarde est conservée." },
-  "confirm.readdAll": { "one": "Copier %1 modif locale dans chezmoi ? Les templates sont ignorés.", "other": "Copier %1 modifs locales dans chezmoi ? Les templates sont ignorés." },
-  "confirm.forget": "Ne plus suivre ce fichier avec chezmoi ? Sa source est retirée du dépôt.",
+  "confirm.applyAll": { "one": "Écraser %1 fichier local avec la version de chezmoi ? Une sauvegarde est conservée. Les scripts ne sont pas exécutés.", "other": "Écraser %1 fichiers locaux avec la version de chezmoi ? Une sauvegarde est conservée. Les scripts ne sont pas exécutés." },
+  "confirm.readdAll": { "one": "Copier dans chezmoi %1 fichier modifié sur cette machine ? Sa source chezmoi est d'abord sauvegardée ; les modèles sont ignorés.", "other": "Copier dans chezmoi %1 fichiers modifiés sur cette machine ? Leurs sources chezmoi sont d'abord sauvegardées ; les modèles sont ignorés." },
+  "confirm.forget": "Ne plus gérer ce fichier avec chezmoi ? Sa source est sauvegardée, puis retirée du dépôt.",
 
   "tip.refresh": "Rafraîchir (r)",
   "tip.backups": "Ouvrir les sauvegardes (b)",
   "tip.lazygit": "Ouvrir le dépôt source dans lazygit (L)",
 
   "bulk.readdAll": "Tout garder",
-  "bulk.readdAllTip": "chezmoi re-add — ce PC → chezmoi (S)",
+  "bulk.readdAllTip": "chezmoi re-add des fichiers modifiés ici — cette machine → chezmoi (S)",
   "bulk.applyAll": "Tout appliquer",
-  "bulk.applyAllTip": "chezmoi apply — chezmoi → ce PC (A)",
+  "bulk.applyAllTip": "chezmoi apply des fichiers listés, hors scripts — chezmoi → cette machine (A)",
 
   "empty.title": "Tes dotfiles correspondent à chezmoi",
   "empty.detail": "Rien à vérifier",
@@ -58,7 +58,8 @@
   "kind.drift": "écart",
 
   "diff.binary": "Fichier binaire — pas de diff texte.",
-  "diff.script": "Un script que chezmoi exécuterait.",
+  "diff.encrypted": "Fichier chiffré — son diff n'est pas affiché ici. Utilise Fusionner pour le voir.",
+  "diff.script": "Un script que chezmoi exécuterait. Pantoufles n'exécute jamais de script — utilise chezmoi apply.",
   "diff.none": "Pas de différence de contenu (droits ou état uniquement).",
   "diff.cut": "Diff trop volumineux pour être affiché en entier — utilise Fusionner pour le voir.",
   "diff.hidden": { "one": "%1 ligne de plus non affichée — Fusionner pour tout voir", "other": "%1 lignes de plus non affichées — Fusionner pour tout voir" },

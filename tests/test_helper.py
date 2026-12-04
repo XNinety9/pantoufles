@@ -60,17 +60,43 @@ elif cmd == "diff":
             sys.stdout.write("+%s\\n" % ("x" * 60) * n)
     else:
         out("diff")
-elif cmd == "source-path": print(os.path.join(d, "src"))
+elif cmd == "source-path":
+    home = os.environ["HOME"]
+    targets = args[2:] if args[1:2] == ["--"] else []
+    if not targets:
+        print(os.path.join(d, "src"))
+    for t in sorted(targets):
+        rel = os.path.relpath(t, home)
+        print(os.path.join(d, "src", "/".join(("dot_" + p[1:]) if p.startswith(".") else p for p in rel.split("/"))))
+elif cmd == "managed" and "--include=encrypted" in args and os.environ.get("STUB_ENC_FAIL"):
+    sys.exit(1)
 elif cmd == "managed":
     if "--include=templates" in args: print(".zshrc")
-    if "--include=encrypted" in args: print(".config/app.conf")
+    if "--include=encrypted" in args: print(os.environ.get("STUB_ENCRYPTED", ".config/new.conf"))
 elif cmd == "git":
     g = args[2:]
     if g[:1] == ["status"]:
         print("# branch.head main\\n# branch.upstream origin/main\\n# branch.ab +2 -1")
         print("1 .M N... 100644 100644 100644 aa bb dot_zshrc")
         print("? dot_new")
-    elif g[:2] == ["diff", "--cached"]: print("dot_zshrc")
+    elif g[:2] == ["diff", "--cached"]:
+        print("dot_zshrc")
+        if os.environ.get("STUB_EXTRA_STAGED"): print("private_dot_ssh/private_id_ed25519")
+    elif g[:1] == ["rev-parse"]:
+        if os.environ.get("STUB_REVPARSE") == "fail":
+            sys.stderr.write("fatal: unable to read index\\n"); sys.exit(128)
+        if os.environ.get("STUB_REVPARSE") == "norepo":
+            sys.stderr.write("fatal: not a git repository (or any parent)\\n"); sys.exit(128)
+        print(os.environ.get("STUB_GITDIR") or os.path.join(d, "gitdir-none"))
+    elif g[:1] == ["pull"] and os.environ.get("STUB_STASH_CONFLICT"):
+        open(os.path.join(os.environ["STUB_GITDIR"], "MERGE_HEAD"), "w").close()
+    elif g[:1] == ["pull"] and os.environ.get("STUB_PULL_FAIL"):
+        os.makedirs(os.path.join(os.environ["STUB_GITDIR"], "rebase-merge"), exist_ok=True)
+        sys.stderr.write("CONFLICT (content): Merge conflict in dot_f\\nchezmoi: git: exit status 1\\n")
+        sys.exit(1)
+    elif g[:2] == ["rebase", "--abort"]:
+        import shutil
+        shutil.rmtree(os.path.join(os.environ["STUB_GITDIR"], "rebase-merge"), ignore_errors=True)
 elif cmd == "dump-config":
     print('{"merge": {"command": "%s"}}' % os.environ.get("STUB_MERGE", "vimdiff"))
 elif cmd == "merge":
@@ -179,7 +205,8 @@ class HelperTest(StubCase):
         self.assertEqual(set(files), {".config/app.conf", ".config/new.conf", ".zshrc"})
         app = files[".config/app.conf"]
         self.assertEqual(app["kind"], "modified")
-        self.assertTrue(app["encrypted"])
+        self.assertFalse(app["encrypted"])
+        self.assertTrue(files[".config/new.conf"]["encrypted"])
         self.assertEqual((app["added"], app["removed"]), (1, 1))
         self.assertEqual([r["t"] for r in app["diff"]], ["h", "c", "d", "a"])
         self.assertEqual(files[".config/new.conf"]["kind"], "missing")
@@ -226,7 +253,8 @@ class HelperTest(StubCase):
         self.assertIn("Merge", r["message"])
 
     def test_commit_push_uses_default_message_and_pushes(self):
-        r = self.run_helper("commit-push", "")
+        fp = self.run_helper("snapshot")["git"]["fingerprint"]
+        r = self.run_helper("commit-push", fp, "")
         self.assertTrue(r["ok"], r)
         calls = self.calls()
         commit = [c for c in calls if c.startswith("git -- commit -m")]
@@ -518,7 +546,8 @@ class AuditTest(StubCase):
         self.assertEqual(h.diff_path('diff --git "a/caf\\303\\251" "b/caf\\303\\251"'), "")
 
     def test_commit_message_is_bounded(self):
-        self.run_helper("commit-push", "x" * 10000)
+        fp = self.run_helper("snapshot")["git"]["fingerprint"]
+        self.run_helper("commit-push", fp, "x" * 10000)
         (commit,) = [c for c in self.calls() if c.startswith("git -- commit -m")]
         self.assertLessEqual(len(commit), len("git -- commit -m ") + 2000)
 
@@ -633,7 +662,7 @@ class DirectoryBackupTest(StubCase):
         h = self.helper()
         self.make_tree()
         seen = []
-        h.current_entries = lambda: {
+        h.current_entries = lambda **k: {
             ".config/tool": {"path": ".config/tool", "local": " ", "apply": "D"},
             ".config/app.conf": {"path": ".config/app.conf", "local": "M", "apply": "A"},
             "run_once.sh": {"path": "run_once.sh", "local": " ", "apply": "R"},
@@ -642,6 +671,245 @@ class DirectoryBackupTest(StubCase):
         h.cz = lambda *a, **k: (0, "", "")
         h.action(["apply-all"])
         self.assertEqual(sorted(seen), [".config/app.conf", ".config/tool"])
+
+
+class ApplyAllScopeTest(StubCase):
+    """Fourth review round: Apply all must not act on anything the status
+    didn't account for."""
+
+    def set_status(self, text):
+        with open(os.path.join(self.stub_dir, "status"), "w") as f:
+            f.write(text)
+
+    def applied(self):
+        return [c for c in self.calls() if c.startswith("apply")]
+
+    def test_apply_all_applies_exactly_the_listed_targets(self):
+        self.run_helper("apply-all")
+        (call,) = self.applied()
+        self.assertTrue(call.startswith("apply --force --recursive=false -- "), call)
+        targets = call.split(" -- ", 1)[1].split(" ")
+        listed = [l[3:] for l in STATUS.splitlines() if l.strip()]
+        self.assertEqual(targets, [os.path.join(self.home, p) for p in listed])
+
+    def test_overlong_path_refuses_apply_all(self):
+        self.set_status(STATUS + " D .config/" + "x" * 1100 + "\n")
+        r = self.run_helper("apply-all")
+        self.assertFalse(r["ok"])
+        self.assertIn("can't handle", r["message"])
+        self.assertEqual(self.applied(), [])
+
+    def test_malformed_line_refuses_apply_all(self):
+        self.set_status(STATUS + "garbage\n")
+        r = self.run_helper("apply-all")
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.applied(), [])
+
+    def test_control_character_in_path_refuses_apply_all(self):
+        self.set_status(STATUS + " M .config/we\x1bird\n")
+        r = self.run_helper("apply-all")
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.applied(), [])
+
+    def test_single_apply_still_works_next_to_an_unreadable_entry(self):
+        self.set_status(STATUS + " D .config/" + "x" * 1100 + "\n")
+        r = self.run_helper("apply", ".config/app.conf")
+        self.assertTrue(r["ok"], r)
+
+    def test_nothing_to_apply(self):
+        self.set_status("")
+        r = self.run_helper("apply-all")
+        self.assertTrue(r["ok"])
+        self.assertEqual(self.applied(), [])
+
+
+class ReviewRound5Test(StubCase):
+    """Local adversarial review before resubmitting: every path that
+    changes files is either backed up, exact, or refused."""
+
+    def set_status(self, text):
+        with open(os.path.join(self.stub_dir, "status"), "w") as f:
+            f.write(text)
+
+    def src(self, rel, text="source\n"):
+        path = os.path.join(self.stub_dir, "src", rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def backups(self):
+        return AuditTest.backups(self)
+
+    def backup_file(self, rel):
+        (stamp,) = self.backups()
+        return os.path.join(self.home, ".local", "state", "x99.pantoufles", "backups", stamp, rel)
+
+    def gitdir(self):
+        g = os.path.join(self.tmp.name, "gitdir")
+        os.makedirs(g, exist_ok=True)
+        return g
+
+    # ---- symlinked parent
+    def test_single_apply_refuses_a_symlinked_parent(self):
+        real = os.path.join(self.home, "real")
+        os.makedirs(real)
+        with open(os.path.join(real, "foo"), "w") as f:
+            f.write("old")
+        os.symlink(real, os.path.join(self.home, ".cfg"))
+        self.set_status(" M .cfg\n M .cfg/foo\n")
+        r = self.run_helper("apply", ".cfg/foo")
+        self.assertFalse(r["ok"])
+        self.assertIn("link", r["message"])
+        self.assertFalse(any(c.startswith("apply") for c in self.calls()))
+
+    # ---- keep mine
+    def test_keep_mine_refuses_a_file_changed_only_in_chezmoi(self):
+        r = self.run_helper("readd", ".zshrc")  # status " M"
+        self.assertFalse(r["ok"])
+        self.assertIn("only changed in chezmoi", r["message"])
+        self.assertFalse(any(c.startswith("re-add") for c in self.calls()))
+
+    def test_keep_mine_backs_up_the_source_first(self):
+        self.src("dot_config/app.conf", "uncommitted source edit\n")
+        # (the stub's re-add leaves the status unchanged, so the helper
+        # reports a skipped template; what matters here is the order)
+        self.run_helper("readd", ".config/app.conf")
+        with open(self.backup_file("chezmoi-source/dot_config/app.conf")) as f:
+            self.assertEqual(f.read(), "uncommitted source edit\n")
+        self.assertIn("re-add --recursive=false -- %s/.config/app.conf" % self.home, self.calls())
+
+    def test_keep_all_mine_passes_only_locally_changed_files(self):
+        self.set_status("MM .config/app.conf\n M .zshrc\n A .config/new.conf\nM  .bashrc\n R run.sh\n")
+        self.src("dot_config/app.conf")
+        r = self.run_helper("readd-all")
+        self.assertTrue(r["ok"], r)
+        (call,) = [c for c in self.calls() if c.startswith("re-add")]
+        self.assertEqual(call, "re-add --recursive=false -- %s/.config/app.conf %s/.bashrc" % (self.home, self.home))
+        self.assertIn("left alone", r["message"])
+        self.assertTrue(os.path.isfile(self.backup_file("chezmoi-source/dot_config/app.conf")))
+
+    def test_keep_all_mine_refuses_an_unreadable_status(self):
+        self.set_status("MM .config/app.conf\n" + "MM .x/" + "y" * 1100 + "\n")
+        r = self.run_helper("readd-all")
+        self.assertFalse(r["ok"])
+        self.assertFalse(any(c.startswith("re-add") for c in self.calls()))
+
+    # ---- forget
+    def test_forget_only_for_missing_files(self):
+        r = self.run_helper("forget", ".config/app.conf")  # MM
+        self.assertFalse(r["ok"])
+        self.assertFalse(any(c.startswith("forget") for c in self.calls()))
+
+    def test_forget_backs_up_the_source_file(self):
+        self.src("dot_config/new.conf", "keep me\n")
+        r = self.run_helper("forget", ".config/new.conf")
+        self.assertTrue(r["ok"], r)
+        with open(self.backup_file("chezmoi-source/dot_config/new.conf")) as f:
+            self.assertEqual(f.read(), "keep me\n")
+
+    def test_forget_refuses_a_source_directory(self):
+        os.makedirs(os.path.join(self.stub_dir, "src", "dot_config", "new.conf"))
+        r = self.run_helper("forget", ".config/new.conf")
+        self.assertFalse(r["ok"])
+        self.assertFalse(any(c.startswith("forget") for c in self.calls()))
+
+    # ---- scripts
+    def test_apply_all_never_runs_scripts(self):
+        self.set_status("MM .config/app.conf\n R run_hello.sh\n")
+        r = self.run_helper("apply-all")
+        self.assertTrue(r["ok"], r)
+        (call,) = [c for c in self.calls() if c.startswith("apply")]
+        self.assertNotIn("run_hello.sh", call)
+        self.assertIn("script", r["message"])
+
+    # ---- repo state
+    def test_failed_pull_is_undone_and_explained(self):
+        g = self.gitdir()
+        r = self.run_helper("pull", STUB_PULL_FAIL="1", STUB_GITDIR=g)
+        self.assertFalse(r["ok"])
+        self.assertIn("CONFLICT", r["message"])
+        self.assertIn("pull undone", r["message"])
+        self.assertIn("git -- rebase --abort", self.calls())
+        self.assertFalse(os.path.exists(os.path.join(g, "rebase-merge")))
+
+    def test_actions_refuse_while_the_repo_is_mid_merge(self):
+        g = self.gitdir()
+        open(os.path.join(g, "MERGE_HEAD"), "w").close()
+        fp = self.run_helper("snapshot", STUB_GITDIR=g)["git"]["fingerprint"]
+        for args in (("apply", ".config/app.conf"), ("apply-all",), ("readd", ".config/app.conf"),
+                     ("readd-all",), ("commit-push", fp, "")):
+            r = self.run_helper(*args, STUB_GITDIR=g)
+            self.assertFalse(r["ok"], args)
+            self.assertIn("middle of a merge", r["message"])
+        self.assertFalse(any(c.split(" ")[0] in ("apply", "re-add") or "git -- add" in c for c in self.calls()))
+
+    # ---- commit & push
+    def test_commit_lists_every_untracked_file(self):
+        self.run_helper("snapshot")
+        self.assertTrue(any("--untracked-files=all" in c for c in self.calls() if c.startswith("git -- status")))
+
+    def test_commit_refuses_a_change_set_the_panel_did_not_show(self):
+        r = self.run_helper("commit-push", "0" * 64, "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("changed since", r["message"])
+        self.assertFalse(any(c.startswith("git -- add") for c in self.calls()))
+
+    def test_commit_unstages_and_refuses_unlisted_staged_files(self):
+        fp = self.run_helper("snapshot")["git"]["fingerprint"]
+        r = self.run_helper("commit-push", fp, "msg", STUB_EXTRA_STAGED="1")
+        self.assertFalse(r["ok"])
+        self.assertIn("git -- reset -q", self.calls())
+        self.assertFalse(any(c.startswith("git -- commit") for c in self.calls()))
+
+    # ---- secrets and disk
+    def test_encrypted_files_have_no_diff_rows(self):
+        d = self.run_helper("snapshot", STUB_ENCRYPTED=".config/app.conf")
+        app = [f for f in d["files"] if f["path"] == ".config/app.conf"][0]
+        self.assertEqual(app["diff"], [])
+        self.assertFalse(app["cut"])
+
+    def test_backup_refuses_when_the_disk_is_nearly_full(self):
+        h = AuditTest.helper(self)
+        real = os.fstatvfs
+        class Tiny:
+            f_bavail = 1
+            f_frsize = 4096
+        h.os.fstatvfs = lambda fd: Tiny()
+        try:
+            with self.assertRaises(h.BackupError):
+                h.backup([".config/app.conf"])
+        finally:
+            h.os.fstatvfs = real
+        self.assertEqual(self.backups(), [])
+
+
+class ReviewRound6Test(StubCase):
+    """Second local review pass."""
+
+    def gitdir(self):
+        return ReviewRound5Test.gitdir(self)
+
+    def test_pull_with_conflicting_autostash_is_not_a_success(self):
+        g = self.gitdir()
+        r = self.run_helper("pull", STUB_STASH_CONFLICT="1", STUB_GITDIR=g)
+        self.assertFalse(r["ok"])
+        self.assertIn("stash", r["message"])
+
+    def test_unknown_repo_state_refuses_changes(self):
+        r = self.run_helper("apply", ".config/app.conf", STUB_REVPARSE="fail")
+        self.assertFalse(r["ok"])
+        self.assertIn("couldn't check", r["message"])
+        self.assertFalse(any(c.startswith("apply") for c in self.calls()))
+
+    def test_source_without_git_is_not_blocked(self):
+        r = self.run_helper("apply", ".config/app.conf", STUB_REVPARSE="norepo")
+        self.assertTrue(r["ok"], r)
+
+    def test_no_diff_rows_when_encrypted_list_is_unreadable(self):
+        d = self.run_helper("snapshot", STUB_ENC_FAIL="1")
+        self.assertTrue(d["ok"])
+        self.assertTrue(all(f["diff"] == [] for f in d["files"]))
 
 
 def load_helper():

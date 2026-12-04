@@ -20,6 +20,7 @@ Actions print one JSON line: {"ok": bool, "message": str}.
 """
 
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -56,6 +57,9 @@ MAX_OUTPUT_BYTES = 3 << 20      # serialized snapshot ceiling
 BACKUP_MAX_BYTES = 512 << 20    # one backup set; larger applies are refused
 BACKUP_MAX_ENTRIES = 50000      # files, links and directories in one set
 BACKUP_MAX_DEPTH = 64
+MAX_APPLY_ARGS = 1 << 20         # bytes of target paths passed to one apply
+MIN_FREE_BYTES = 64 << 20       # left free on the backup filesystem
+SOURCE_BACKUP = "chezmoi-source"  # where source files go inside a backup set
 MAX_MESSAGE_CHARS = 2000        # commit message
 
 # Wall-clock budget per command, on top of each call's own timeout, so a
@@ -224,6 +228,29 @@ def parse_status(text):
     return entries
 
 
+class UnaccountedStatus(RuntimeError):
+    pass
+
+
+def parse_status_strict(text):
+    """Like parse_status, but every line must be understood.
+
+    Apply all uses this: an entry it can't represent (malformed line,
+    control characters, path over MAX_PATH_CHARS…) refuses the whole
+    action instead of being skipped.
+    """
+    entries = []
+    for line in text.split("\n"):
+        if line == "":
+            continue
+        if len(line) < 4 or line[2] != " " or not valid_target(line[3:]):
+            raise UnaccountedStatus(
+                "chezmoi status lists an entry Pantoufles can't handle (%s) — "
+                "apply with chezmoi directly" % clip(line, 60))
+        entries.append({"path": line[3:], "local": line[0], "apply": line[1]})
+    return entries
+
+
 def kind_for(apply_code, local_code):
     return {
         "M": "modified",
@@ -310,8 +337,23 @@ def fit_output(result, limit=MAX_OUTPUT_BYTES):
     return data
 
 
+def git_entries(text):
+    """The change lines of `git status --porcelain=v2` (no headers)."""
+    return [l for l in text.split("\n") if l and not l.startswith("# ")]
+
+
+def git_fingerprint(text):
+    """Identity of the exact change set, so Commit & push can refuse to
+    commit anything other than what the panel showed."""
+    h = hashlib.sha256()
+    for line in sorted(git_entries(text)):
+        h.update(line.encode("utf-8", "surrogateescape") + b"\0")
+    return h.hexdigest()
+
+
 def parse_git(text):
-    info = {"branch": "", "upstream": "", "ahead": 0, "behind": 0, "dirty": [], "available": True}
+    info = {"branch": "", "upstream": "", "ahead": 0, "behind": 0, "dirty": [], "available": True,
+            "total": len(git_entries(text)), "fingerprint": git_fingerprint(text)}
     for line in text.splitlines():
         if line.startswith("# branch.head "):
             info["branch"] = line.split(" ", 2)[2]
@@ -344,7 +386,9 @@ def parse_git(text):
 
 
 def valid_target(path):
-    if not path or len(path) > MAX_PATH_CHARS or path.startswith("/") or "\x00" in path or "\n" in path:
+    if not path or len(path) > MAX_PATH_CHARS or path.startswith("/"):
+        return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in path):
         return False
     return all(part not in ("", ".", "..") for part in path.split("/"))
 
@@ -369,13 +413,19 @@ def snapshot(max_lines):
         shown = entries[:MAX_FILES]
         wanted = {e["path"] for e in shown}
         _, tout, _ = cz("managed", "--include=templates", timeout=30)
-        _, eout, _ = cz("managed", "--include=encrypted", timeout=30)
+        ecode, eout, _, ecut = capture([CHEZMOI, "--no-tty", "--color=false", "--no-pager",
+                                        "managed", "--include=encrypted"], timeout=30)
         templates = set(tout.splitlines()) & wanted
         encrypted = set(eout.splitlines()) & wanted
         dcode, dout, _, dcut = capture(
             [CHEZMOI, "--no-tty", "--color=false", "--no-pager", "diff", "--reverse"],
             timeout=90, limit=DIFF_CAPTURE_LIMIT)
-        diffs, last = shape_diffs(dout, wanted, max_lines) if (dcode == 0 or dcut) else ({}, None)
+        # Encrypted files: chezmoi diff shows them decrypted. Keep secrets
+        # out of the panel; Merge shows them on demand in a terminal.
+        # If the list of encrypted files can't be read in full, show no diff
+        # rows at all rather than risk showing a secret.
+        shown_rows = wanted - encrypted if ecode == 0 and not ecut else set()
+        diffs, last = shape_diffs(dout, shown_rows, max_lines) if (dcode == 0 or dcut) else ({}, None)
         del dout
         if dcut:
             # The diff stopped early: the file it stopped in is partial and
@@ -386,7 +436,7 @@ def snapshot(max_lines):
                 diffs[p] = dict(empty_shape(), cut=True)
         for e in shown:
             shaped = diffs.get(e["path"]) or empty_shape()
-            if e["apply"] == "R":
+            if e["apply"] == "R" or e["path"] not in shown_rows:
                 shaped["cut"] = False
             files.append({
                 "path": e["path"],
@@ -397,8 +447,13 @@ def snapshot(max_lines):
                 **shaped,
             })
 
-    gcode, gout, gerr = git("status", "--porcelain=v2", "--branch", timeout=30)
+    try:
+        gcode, gout, gerr = git_status()
+    except Truncated as e:
+        gcode, gout, gerr = 1, "", str(e)
     gitinfo = parse_git(gout) if gcode == 0 else {"available": False, "error": short_error(gerr)}
+    if gcode == 0:
+        gitinfo["operation"] = repo_operation()
 
     return {
         "ok": True,
@@ -414,13 +469,105 @@ def snapshot(max_lines):
 # ---------------------------------------------------------------- actions
 
 
-def current_entries():
-    """Every path chezmoi would change. Refuses a cut status: apply-all
-    must not overwrite files it couldn't list (and back up)."""
+def current_entries(strict=False):
+    """Every path chezmoi would change, in chezmoi's order. Refuses a
+    status cut by the capture limit; with `strict`, also one containing
+    any entry that can't be represented (see parse_status_strict)."""
     code, out, err = run_complete([CHEZMOI, "--no-tty", "--color=false", "--no-pager", "status"], timeout=60)
     if code != 0:
         raise RuntimeError(short_error(err, out) or "chezmoi status failed")
-    return {e["path"]: e for e in parse_status(out)}
+    return {e["path"]: e for e in (parse_status_strict(out) if strict else parse_status(out))}
+
+
+def git_status():
+    return run_complete([CHEZMOI, "--no-tty", "git", "--", "status", "--porcelain=v2", "--branch",
+                         "--untracked-files=all"], timeout=30)
+
+
+def repo_operation():
+    """"rebase", "merge"… when the source repo is mid-operation, else ""."""
+    code, out, err = git("rev-parse", "--absolute-git-dir", timeout=20)
+    gitdir = out.strip()
+    if code != 0 and "not a git repository" in err:
+        return ""  # no repo, nothing in progress
+    if code != 0 or not os.path.isabs(gitdir):
+        return "unknown"
+    for name, op in (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
+                     ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")):
+        if os.path.lexists(os.path.join(gitdir, name)):
+            return op
+    code, out, _ = git("ls-files", "--unmerged", timeout=20)
+    if code != 0:
+        return "unknown"
+    return "merge" if out.strip() else ""
+
+
+def require_idle_repo():
+    """Refuse to change files while the source repo is mid-rebase/merge:
+    its files may hold conflict markers."""
+    op = repo_operation()
+    if op == "unknown":
+        raise RuntimeError("couldn't check the state of the dotfiles repo — try again")
+    if op:
+        raise RuntimeError("the dotfiles repo is in the middle of a %s — finish or abort it "
+                           "(lazygit) first" % op)
+
+
+def source_dir():
+    code, out, err = cz("source-path", timeout=20)
+    path = out.strip()
+    if code != 0 or not os.path.isabs(path):
+        raise RuntimeError(short_error(err, out) or "chezmoi source-path failed")
+    return os.path.realpath(path)
+
+
+def source_rels(targets):
+    """Source paths (relative to the source dir) behind `targets`."""
+    if not targets:
+        return "", []
+    sdir = source_dir()
+    code, out, err = run_complete([CHEZMOI, "--no-tty", "source-path", "--"]
+                                  + [os.path.join(HOME, t) for t in targets], timeout=60)
+    if code != 0:
+        raise RuntimeError(short_error(err, out) or "chezmoi source-path failed")
+    rels = []
+    for line in out.split("\n"):
+        if not line:
+            continue
+        real = os.path.join(os.path.realpath(os.path.dirname(line)), os.path.basename(line))
+        if not real.startswith(sdir + "/"):
+            raise RuntimeError("source of a target is outside the source directory")
+        rel = real[len(sdir) + 1:]
+        if not valid_target(rel):
+            raise RuntimeError("unexpected source path")
+        rels.append(rel)
+    return sdir, rels
+
+
+def require_real_parents(path):
+    """Every existing ancestor of ~/path must be a real directory: chezmoi
+    would otherwise write through a link (outside the backup) or replace
+    a file that isn't part of this action."""
+    parts = path.split("/")
+    for i in range(1, len(parts)):
+        anc = "/".join(parts[:i])
+        try:
+            st = os.lstat(os.path.join(HOME, anc))
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(st.st_mode):
+            raise RuntimeError("~/%s is a link or a file — use Apply all or chezmoi for this one" % anc)
+
+
+def git_error(err, out):
+    """The useful line of a failed git call run through `chezmoi git`."""
+    lines = [l.strip() for l in (err + "\n" + out).splitlines()
+             if l.strip() and not l.startswith("chezmoi: git:")]
+    for key in ("CONFLICT", "error:", "fatal:", "rejected", "hint:"):
+        for l in lines:
+            if key in l:
+                return clip(l, 300)
+    return clip(lines[-1], 300) if lines else "git failed"
 
 
 def require_target(path):
@@ -526,6 +673,12 @@ class Budget:
                               % (BACKUP_MAX_BYTES >> 20))
 
 
+def nested_free(rels):
+    """Sorted unique paths, dropping any below another one in the set."""
+    rels = set(rels)
+    return sorted(r for r in rels if not any(r.startswith(o + "/") for o in rels if o != r))
+
+
 def backup_roots(paths):
     """The local paths an apply of `paths` can overwrite or remove.
 
@@ -550,11 +703,10 @@ def backup_roots(paths):
                 break
         if os.path.lexists(os.path.join(HOME, p)):
             roots.add(p)
-    return sorted(r for r in roots
-                  if not any(r.startswith(o + "/") for o in roots if o != r))
+    return nested_free(roots)
 
 
-def copy_into(root_fd, rel, budget):
+def copy_into(root_fd, rel, budget, base=None, prefix=()):
     """Copy ~/rel, whatever its type, to <root_fd>/rel.
 
     Destination directories are opened and verified one level at a time
@@ -562,12 +714,13 @@ def copy_into(root_fd, rel, budget):
     without following any link, so a directory is copied with its whole
     content and links are saved as links.
     """
+    base = base or HOME
     parts = rel.split("/")
     chain = [os.dup(root_fd)]
     try:
-        for name in parts[:-1]:
+        for name in list(prefix) + parts[:-1]:
             chain.append(open_private_dir(chain[-1], name))
-        src_parent = os.open(os.path.join(HOME, *parts[:-1]) if len(parts) > 1 else HOME,
+        src_parent = os.open(os.path.join(base, *parts[:-1]) if len(parts) > 1 else base,
                              os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             copy_entry(src_parent, parts[-1], chain[-1], budget, 0)
@@ -617,6 +770,9 @@ def copy_regular(sdir, name, st, ddir):
     FIFO swapped in can't hang the copy), and must still be the file that
     was checked (same device and inode).
     """
+    vfs = os.fstatvfs(ddir)
+    if vfs.f_bavail * vfs.f_frsize < st.st_size + MIN_FREE_BYTES:
+        raise BackupError("not enough free space for the backup")
     sfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sdir)
     try:
         sst = os.fstat(sfd)
@@ -642,7 +798,7 @@ def copy_regular(sdir, name, st, ddir):
         os.close(sfd)
 
 
-def backup(paths):
+def backup(paths, source_paths=(), source_dir=""):
     """Copy everything an apply of `paths` could overwrite or remove.
 
     Directories are copied with their whole content (chezmoi can remove a
@@ -653,7 +809,9 @@ def backup(paths):
     UnsafeState is raised — the caller then doesn't apply.
     """
     roots = backup_roots(paths)
-    if not roots:
+    sources = nested_free(p for p in source_paths if valid_target(p)
+                          and os.path.lexists(os.path.join(source_dir, p)))
+    if not roots and not sources:
         return ""
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     backups_fd = private_tree(PLUGIN_ID, "backups")
@@ -666,6 +824,8 @@ def backup(paths):
                 budget = Budget()
                 for p in roots:
                     copy_into(stamp_fd, p, budget)
+                for p in sources:
+                    copy_into(stamp_fd, p, budget, base=source_dir, prefix=(SOURCE_BACKUP,))
             finally:
                 os.close(stamp_fd)
             os.fsync(backups_fd)
@@ -711,6 +871,8 @@ def action(argv):
         e = require_target(arg)
         if e["apply"] == "R":
             raise RuntimeError("scripts only run with Apply all")
+        require_idle_repo()
+        require_real_parents(arg)
         backup([arg])
         # --recursive=false: on a directory entry, only that entry — never
         # its children, which weren't backed up.
@@ -721,6 +883,13 @@ def action(argv):
         e = require_target(arg)
         if e["apply"] in ("A", "R"):
             raise RuntimeError("nothing on this machine to save")
+        if e["local"] == " ":
+            # Unchanged here since the last apply: the difference comes from
+            # chezmoi (a pull, an edit). re-add would undo it.
+            raise RuntimeError("this file only changed in chezmoi — use Take chezmoi's or Merge")
+        require_idle_repo()
+        sdir, rels = source_rels([arg])
+        backup([], rels, sdir)
         code, out, err = cz("re-add", "--recursive=false", "--", os.path.join(HOME, arg), timeout=120)
         if code == 0:
             # re-add silently skips templates; say so instead of claiming success.
@@ -730,37 +899,115 @@ def action(argv):
 
     if verb == "forget":
         e = require_target(arg)
+        if e["apply"] != "A":
+            raise RuntimeError("only files missing on this machine can be forgotten here")
+        require_idle_repo()
+        sdir, rels = source_rels([arg])
+        for rel in rels:
+            if not stat.S_ISREG(os.lstat(os.path.join(sdir, rel)).st_mode):
+                raise RuntimeError("its chezmoi source isn't a plain file — forget it with chezmoi directly")
+        backup([], rels, sdir)
         code, out, err = cz("forget", "--force", "--", os.path.join(HOME, arg), timeout=60)
         return code == 0, short_error(err, out)
 
     if verb == "apply-all":
-        entries = current_entries()
-        # Everything listed that exists here, scripts aside: modified,
-        # removed, or replaced by another type — directories included.
-        backup([p for p, e in entries.items() if e["apply"] != "R"])
-        code, out, err = cz("apply", "--force", timeout=600)
-        return code == 0, short_error(err, out)
+        # Apply exactly the targets that were listed and backed up, never
+        # chezmoi's whole target set: an entry the status didn't show (or
+        # that we couldn't read) can't be touched. The list keeps chezmoi's
+        # order, parents first, as --recursive=false needs.
+        # Scripts are never run from the panel: what they change can't be
+        # backed up. `chezmoi apply` in a terminal runs them.
+        entries = current_entries(strict=True)
+        scripts = sum(1 for e in entries.values() if e["apply"] == "R")
+        paths = [p for p, e in entries.items() if e["apply"] != "R"]
+        note = ("%d script(s) not run — run chezmoi apply for those" % scripts) if scripts else ""
+        if not paths:
+            return True, note or "nothing to apply"
+        targets = [os.path.join(HOME, p) for p in paths]
+        if sum(len(t) + 1 for t in targets) > MAX_APPLY_ARGS:
+            raise RuntimeError("too many changes to apply from the panel — use chezmoi apply")
+        require_idle_repo()
+        # Everything listed that exists here: modified, removed, or replaced
+        # by another type — directories included.
+        backup(paths)
+        code, out, err = cz("apply", "--force", "--recursive=false", "--", *targets, timeout=600)
+        return code == 0, short_error(err, out) or note
 
     if verb == "readd-all":
-        code, out, err = cz("re-add", timeout=300)
-        return code == 0, short_error(err, out)
+        # Only files changed on this machine, passed explicitly; their
+        # chezmoi sources are backed up first.
+        entries = current_entries(strict=True)
+        paths = [p for p, e in entries.items() if e["local"] != " " and e["apply"] not in ("A", "R")]
+        skipped = len(entries) - len(paths)
+        note = ("%d file(s) changed only in chezmoi left alone" % skipped) if skipped else ""
+        if not paths:
+            return True, note or "nothing to keep"
+        targets = [os.path.join(HOME, p) for p in paths]
+        if sum(len(t) + 1 for t in targets) > MAX_APPLY_ARGS:
+            raise RuntimeError("too many changes to keep from the panel — use chezmoi re-add")
+        require_idle_repo()
+        sdir, rels = source_rels(paths)
+        backup([], rels, sdir)
+        code, out, err = cz("re-add", "--recursive=false", "--", *targets, timeout=300)
+        return code == 0, short_error(err, out) or note
 
     if verb == "pull":
+        require_idle_repo()
         code, out, err = git("pull", "--rebase", "--autostash", timeout=120)
-        return code == 0, short_error(err, out)
+        if code == 0:
+            if repo_operation():
+                # The rebase worked but re-applying the autostash conflicted:
+                # git exits 0 and leaves conflict markers behind.
+                return False, ("pulled, but your uncommitted changes conflict with it — they are kept "
+                               "in the stash; resolve the conflict in lazygit")
+            return True, ""
+        message = git_error(err, out)
+        if repo_operation() == "rebase":
+            # Don't leave conflict markers in the source: undo the rebase
+            # (autostash is restored) and let the user resolve it in lazygit.
+            acode, _, _ = git("rebase", "--abort", timeout=60)
+            message += (" — pull undone, nothing changed; resolve it in lazygit" if acode == 0
+                        else " — the repo is mid-rebase; finish it in lazygit")
+        return False, message
 
     if verb == "commit-push":
+        # Commit exactly what the panel showed: `arg` is the fingerprint of
+        # the change list it displayed (every untracked file listed).
+        expected = argv[1] if len(argv) > 1 else ""
+        message_arg = argv[2] if len(argv) > 2 else ""
+        require_idle_repo()
+        code, gout, gerr = git_status()
+        if code != 0:
+            return False, git_error(gerr, gout)
+        lines = git_entries(gout)
+        if len(lines) > MAX_FILES:
+            raise RuntimeError("too many changes to review here — commit them in lazygit")
+        if lines and git_fingerprint(gout) != expected:
+            raise RuntimeError("the repo changed since the panel showed it — check the list and try again")
+        shown = set()
+        for l in lines:
+            fields = l.split(" ", 8) if l.startswith("1 ") else l.split(" ", 9) if l.startswith("2 ") else None
+            if l.startswith("? "):
+                shown.add(l[2:])
+            elif fields and len(fields) in (9, 10):
+                shown.update(fields[-1].split("\t"))
         code, out, err = git("add", "-A")
         if code != 0:
-            return False, short_error(err, out)
-        code, staged, _ = git("diff", "--cached", "--name-only")
+            return False, git_error(err, out)
+        code, staged, err = git("diff", "--cached", "--name-only")
+        if code != 0:
+            return False, git_error(err, staged)
         names = [n for n in staged.splitlines() if n]
+        if set(names) - shown:
+            rcode, _, _ = git("reset", "-q")
+            raise RuntimeError("the repo changed while committing — nothing committed%s, try again"
+                               % ("" if rcode == 0 else " (and unstaging failed; check lazygit)"))
         committed = False
         if names:
-            message = arg.strip()[:MAX_MESSAGE_CHARS] or default_message(names)
+            message = message_arg.strip()[:MAX_MESSAGE_CHARS] or default_message(names)
             code, out, err = git("commit", "-m", message, timeout=60)
             if code != 0:
-                return False, short_error(err, out)
+                return False, git_error(err, out)
             committed = True
         code, gout, _ = git("status", "--porcelain=v2", "--branch")
         info = parse_git(gout)
@@ -769,7 +1016,7 @@ def action(argv):
         if info["ahead"] == 0:
             return True, "committed" if committed else "nothing to push"
         code, out, err = git("push", timeout=120)
-        return code == 0, short_error(err, out)
+        return code == 0, "" if code == 0 else git_error(err, out)
 
     raise RuntimeError("unknown action %s" % verb)
 

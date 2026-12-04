@@ -43,3 +43,8 @@ test("themeColor reads named or numbered keys", () => {
   assert.equal(M.themeColor('green = "#123456"\ncolor2 = "#00bb00"', ["green", "color2"]), "#123456")
   assert.equal(M.themeColor("", ["red"]), "")
 })
+
+test("keep mine is offered only when this machine's copy changed", () => {
+  assert.equal(M.canDo({ kind: "modified", status: "MM" }, "readd"), true)
+  assert.equal(M.canDo({ kind: "modified", status: " M" }, "readd"), false)
+})

@@ -486,13 +486,15 @@ class AuditTest(StubCase):
         os.remove(src)
         os.mkfifo(src)
         out = os.open(self.tmp.name, os.O_RDONLY | os.O_DIRECTORY)
+        sdir = os.open(os.path.dirname(src), os.O_RDONLY | os.O_DIRECTORY)
         try:
             start = time.monotonic()
             with self.assertRaises(h.BackupError):
-                h.copy_regular(src, ".config/app.conf", st, out, "copy")
+                h.copy_regular(sdir, "app.conf", st, out)
             self.assertLess(time.monotonic() - start, 2)
         finally:
             os.close(out)
+            os.close(sdir)
 
     # ---- found in the audit
 
@@ -519,6 +521,127 @@ class AuditTest(StubCase):
         self.run_helper("commit-push", "x" * 10000)
         (commit,) = [c for c in self.calls() if c.startswith("git -- commit -m")]
         self.assertLessEqual(len(commit), len("git -- commit -m ") + 2000)
+
+
+class DirectoryBackupTest(StubCase):
+    """Third review round: chezmoi can remove a directory recursively or
+    replace it by another type, so a directory is backed up whole."""
+
+    def helper(self):
+        return AuditTest.helper(self)
+
+    def make_tree(self):
+        root = os.path.join(self.home, ".config", "tool")
+        os.makedirs(os.path.join(root, "sub", "deeper"))
+        with open(os.path.join(root, "a.conf"), "w") as f:
+            f.write("alpha")
+        with open(os.path.join(root, "sub", "deeper", "b.conf"), "wb") as f:
+            f.write(os.urandom(5000))
+        os.symlink("/etc/passwd", os.path.join(root, "sub", "link"))
+        os.mkfifo(os.path.join(root, "pipe"))
+        return root
+
+    def set_root(self, h, stamp):
+        return os.path.join(h.BACKUP_DIR, stamp, ".config", "tool")
+
+    def test_directory_is_backed_up_with_its_whole_content(self):
+        h = self.helper()
+        root = self.make_tree()
+        h.backup([".config/tool"])
+        (stamp,) = AuditTest.backups(self)
+        copy = self.set_root(h, stamp)
+        with open(os.path.join(copy, "a.conf")) as f:
+            self.assertEqual(f.read(), "alpha")
+        with open(os.path.join(root, "sub", "deeper", "b.conf"), "rb") as a, \
+             open(os.path.join(copy, "sub", "deeper", "b.conf"), "rb") as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(os.readlink(os.path.join(copy, "sub", "link")), "/etc/passwd")
+        self.assertFalse(os.path.lexists(os.path.join(copy, "pipe")))
+        for d, dirs, files in os.walk(copy):
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+            for name in files:
+                st = os.lstat(os.path.join(d, name))
+                if not stat.S_ISLNK(st.st_mode):
+                    self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+
+    def test_symlinked_directory_inside_the_tree_is_not_followed(self):
+        h = self.helper()
+        root = self.make_tree()
+        outside = os.path.join(self.tmp.name, "outside")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "secret"), "w") as f:
+            f.write("x")
+        os.symlink(outside, os.path.join(root, "elsewhere"))
+        h.backup([".config/tool"])
+        (stamp,) = AuditTest.backups(self)
+        link = os.path.join(self.set_root(h, stamp), "elsewhere")
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), outside)
+
+    def test_apply_on_a_directory_too_large_to_back_up_is_refused(self):
+        h = self.helper()
+        self.make_tree()
+        h.BACKUP_MAX_BYTES = 1000
+        calls = []
+        h.require_target = lambda p: {"path": p, "local": " ", "apply": "D"}
+        h.cz = lambda *a, **k: calls.append(a) or (0, "", "")
+        with self.assertRaises(h.BackupError):
+            h.action(["apply", ".config/tool"])
+        self.assertEqual(calls, [])
+        self.assertEqual(AuditTest.backups(self), [])
+
+    def test_entry_and_depth_limits_refuse_the_apply(self):
+        h = self.helper()
+        self.make_tree()
+        h.BACKUP_MAX_ENTRIES = 3
+        with self.assertRaises(h.BackupError):
+            h.backup([".config/tool"])
+        h = self.helper()
+        h.BACKUP_MAX_DEPTH = 1
+        with self.assertRaises(h.BackupError):
+            h.backup([".config/tool"])
+        self.assertEqual(AuditTest.backups(self), [])
+
+    def test_apply_backs_up_the_directory_before_applying(self):
+        h = self.helper()
+        self.make_tree()
+        order = []
+        real = h.backup
+        h.backup = lambda paths: order.append(("backup", paths)) or real(paths)
+        h.require_target = lambda p: {"path": p, "local": " ", "apply": "M"}
+        h.cz = lambda *a, **k: order.append(("cz",) + a) or (0, "", "")
+        h.action(["apply", ".config/tool"])
+        self.assertEqual(order[0], ("backup", [".config/tool"]))
+        self.assertEqual(order[1][:2], ("cz", "apply"))
+        (stamp,) = AuditTest.backups(self)
+        self.assertTrue(os.path.isfile(os.path.join(self.set_root(h, stamp), "a.conf")))
+
+    def test_non_directory_ancestor_is_backed_up_too(self):
+        h = self.helper()
+        with open(os.path.join(self.home, ".config", "blocker"), "w") as f:
+            f.write("I am a file")
+        self.assertEqual(h.backup_roots([".config/blocker/inner.conf"]), [".config/blocker"])
+
+    def test_nested_roots_are_copied_once(self):
+        h = self.helper()
+        self.make_tree()
+        self.assertEqual(h.backup_roots([".config/tool/a.conf", ".config/tool"]), [".config/tool"])
+        h.backup([".config/tool/a.conf", ".config/tool"])
+        self.assertEqual(len(AuditTest.backups(self)), 1)
+
+    def test_apply_all_backs_up_every_listed_entry_except_scripts(self):
+        h = self.helper()
+        self.make_tree()
+        seen = []
+        h.current_entries = lambda: {
+            ".config/tool": {"path": ".config/tool", "local": " ", "apply": "D"},
+            ".config/app.conf": {"path": ".config/app.conf", "local": "M", "apply": "A"},
+            "run_once.sh": {"path": "run_once.sh", "local": " ", "apply": "R"},
+        }
+        h.backup = lambda paths: seen.extend(paths) or ""
+        h.cz = lambda *a, **k: (0, "", "")
+        h.action(["apply-all"])
+        self.assertEqual(sorted(seen), [".config/app.conf", ".config/tool"])
 
 
 def load_helper():

@@ -54,6 +54,8 @@ DIFF_CAPTURE_LIMIT = 4 << 20    # 4 MiB of raw `chezmoi diff`
 TOTAL_DIFF_ROWS = 4000          # rows across all files in one snapshot
 MAX_OUTPUT_BYTES = 3 << 20      # serialized snapshot ceiling
 BACKUP_MAX_BYTES = 512 << 20    # one backup set; larger applies are refused
+BACKUP_MAX_ENTRIES = 50000      # files, links and directories in one set
+BACKUP_MAX_DEPTH = 64
 MAX_MESSAGE_CHARS = 2000        # commit message
 
 # Wall-clock budget per command, on top of each call's own timeout, so a
@@ -506,46 +508,122 @@ def write_all(fd, data):
         view = view[n:]
 
 
-def copy_into(root_fd, rel):
-    """Copy ~/rel to <root_fd>/rel without following links on either side.
+class Budget:
+    """Running limits for one backup set."""
 
-    Returns the bytes copied. The source must still be the regular file
-    that was checked (same device and inode, opened without blocking, so a
-    FIFO swapped in can't hang the copy) and every byte read must reach the
-    backup, which is fsync'ed along with the directories leading to it.
+    def __init__(self):
+        self.bytes = 0
+        self.entries = 0
+
+    def take(self, size=0):
+        self.entries += 1
+        self.bytes += size
+        if self.entries > BACKUP_MAX_ENTRIES:
+            raise BackupError("backup would hold more than %d entries — apply it with chezmoi directly"
+                              % BACKUP_MAX_ENTRIES)
+        if self.bytes > BACKUP_MAX_BYTES:
+            raise BackupError("backup would be more than %d MiB — apply it with chezmoi directly"
+                              % (BACKUP_MAX_BYTES >> 20))
+
+
+def backup_roots(paths):
+    """The local paths an apply of `paths` can overwrite or remove.
+
+    Each existing target, plus any ancestor that exists but isn't a real
+    directory (a file or link chezmoi would have to replace to create the
+    target). Paths below another root are dropped: the root's copy holds
+    them.
+    """
+    roots = set()
+    for p in paths:
+        if not valid_target(p):
+            continue
+        parts = p.split("/")
+        for i in range(1, len(parts)):
+            anc = "/".join(parts[:i])
+            try:
+                st = os.lstat(os.path.join(HOME, anc))
+            except FileNotFoundError:
+                break
+            if not stat.S_ISDIR(st.st_mode):
+                roots.add(anc)
+                break
+        if os.path.lexists(os.path.join(HOME, p)):
+            roots.add(p)
+    return sorted(r for r in roots
+                  if not any(r.startswith(o + "/") for o in roots if o != r))
+
+
+def copy_into(root_fd, rel, budget):
+    """Copy ~/rel, whatever its type, to <root_fd>/rel.
+
+    Destination directories are opened and verified one level at a time
+    (see open_private_dir); the source is walked through directory fds
+    without following any link, so a directory is copied with its whole
+    content and links are saved as links.
     """
     parts = rel.split("/")
     chain = [os.dup(root_fd)]
     try:
         for name in parts[:-1]:
             chain.append(open_private_dir(chain[-1], name))
-        dfd = chain[-1]
-        src = os.path.join(HOME, rel)
-        st = os.lstat(src)
-        name = parts[-1]
-        copied = 0
-        if stat.S_ISLNK(st.st_mode):
-            os.symlink(os.readlink(src), name, dir_fd=dfd)
-        elif stat.S_ISREG(st.st_mode):
-            copied = copy_regular(src, rel, st, dfd, name)
-        # directories, sockets…: nothing apply could lose
+        src_parent = os.open(os.path.join(HOME, *parts[:-1]) if len(parts) > 1 else HOME,
+                             os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            copy_entry(src_parent, parts[-1], chain[-1], budget, 0)
+        finally:
+            os.close(src_parent)
         for fd in reversed(chain):
             os.fsync(fd)
-        return copied
     finally:
         for fd in chain:
             os.close(fd)
 
 
-def copy_regular(src, rel, st, dfd, name):
-    """Copy one regular file into dfd/name; every byte checked, fsync'ed."""
-    sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+def copy_entry(sdir, name, ddir, budget, depth):
+    """Copy sdir/name into ddir/name; directories recursively."""
+    st = os.stat(name, dir_fd=sdir, follow_symlinks=False)
+    if stat.S_ISLNK(st.st_mode):
+        budget.take()
+        os.symlink(os.readlink(name, dir_fd=sdir), name, dir_fd=ddir)
+    elif stat.S_ISREG(st.st_mode):
+        budget.take(st.st_size)
+        copy_regular(sdir, name, st, ddir)
+    elif stat.S_ISDIR(st.st_mode):
+        budget.take()
+        if depth >= BACKUP_MAX_DEPTH:
+            raise BackupError("directory tree deeper than %d levels" % BACKUP_MAX_DEPTH)
+        sfd = os.open(name, DIR_FLAGS, dir_fd=sdir)
+        try:
+            sst = os.fstat(sfd)
+            if (sst.st_dev, sst.st_ino) != (st.st_dev, st.st_ino):
+                raise BackupError("%s changed while it was being backed up" % name)
+            dfd = open_private_dir(ddir, name)
+            try:
+                for child in sorted(os.listdir(sfd)):
+                    copy_entry(sfd, child, dfd, budget, depth + 1)
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(sfd)
+    # Sockets, FIFOs and devices hold no content an apply could lose.
+
+
+def copy_regular(sdir, name, st, ddir):
+    """Copy one regular file; every byte checked, size verified, fsync'ed.
+
+    The source is opened without following links and without blocking (a
+    FIFO swapped in can't hang the copy), and must still be the file that
+    was checked (same device and inode).
+    """
+    sfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sdir)
     try:
         sst = os.fstat(sfd)
         if not stat.S_ISREG(sst.st_mode) or (sst.st_dev, sst.st_ino) != (st.st_dev, st.st_ino):
-            raise BackupError("%s changed while it was being backed up" % rel)
+            raise BackupError("%s changed while it was being backed up" % name)
         ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                      0o600, dir_fd=dfd)
+                      0o600, dir_fd=ddir)
         try:
             copied = 0
             while True:
@@ -555,35 +633,28 @@ def copy_regular(src, rel, st, dfd, name):
                 write_all(ofd, chunk)
                 copied += len(chunk)
             if copied != sst.st_size or os.fstat(ofd).st_size != copied:
-                raise BackupError("%s: incomplete copy (%d of %d bytes)" % (rel, copied, sst.st_size))
+                raise BackupError("%s: incomplete copy (%d of %d bytes)" % (name, copied, sst.st_size))
             os.utime(ofd, ns=(sst.st_atime_ns, sst.st_mtime_ns))
             os.fsync(ofd)
         finally:
             os.close(ofd)
-        return copied
     finally:
         os.close(sfd)
 
 
 def backup(paths):
-    """Copy local files that apply is about to overwrite or delete.
+    """Copy everything an apply of `paths` could overwrite or remove.
 
-    All or nothing: if the tree can't be made private, the set is larger
-    than BACKUP_MAX_BYTES, or any byte fails to reach disk, the partial set
-    is removed and BackupError/UnsafeState is raised — the caller then
-    doesn't apply.
+    Directories are copied with their whole content (chezmoi can remove a
+    directory recursively, or replace it by a file or link). All or
+    nothing: if the tree can't be made private, a limit is exceeded
+    (BACKUP_MAX_BYTES, BACKUP_MAX_ENTRIES, BACKUP_MAX_DEPTH) or any byte
+    fails to reach disk, the partial set is removed and BackupError /
+    UnsafeState is raised — the caller then doesn't apply.
     """
-    existing = [p for p in paths if valid_target(p) and os.path.lexists(os.path.join(HOME, p))]
-    if not existing:
+    roots = backup_roots(paths)
+    if not roots:
         return ""
-    total = 0
-    for p in existing:
-        st = os.lstat(os.path.join(HOME, p))
-        if stat.S_ISREG(st.st_mode):
-            total += st.st_size
-    if total > BACKUP_MAX_BYTES:
-        raise BackupError("backup would be %d MiB (limit %d MiB) — apply it with chezmoi directly"
-                          % (total >> 20, BACKUP_MAX_BYTES >> 20))
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     backups_fd = private_tree(PLUGIN_ID, "backups")
     try:
@@ -592,11 +663,9 @@ def backup(paths):
         try:
             stamp_fd = open_private_dir(backups_fd, stamp, create=False)
             try:
-                copied = 0
-                for p in existing:
-                    copied += copy_into(stamp_fd, p)
-                    if copied > BACKUP_MAX_BYTES:
-                        raise BackupError("backup grew past %d MiB while copying" % (BACKUP_MAX_BYTES >> 20))
+                budget = Budget()
+                for p in roots:
+                    copy_into(stamp_fd, p, budget)
             finally:
                 os.close(stamp_fd)
             os.fsync(backups_fd)
@@ -666,7 +735,9 @@ def action(argv):
 
     if verb == "apply-all":
         entries = current_entries()
-        backup([p for p, e in entries.items() if e["apply"] in ("M", "D")])
+        # Everything listed that exists here, scripts aside: modified,
+        # removed, or replaced by another type — directories included.
+        backup([p for p, e in entries.items() if e["apply"] != "R"])
         code, out, err = cz("apply", "--force", timeout=600)
         return code == 0, short_error(err, out)
 

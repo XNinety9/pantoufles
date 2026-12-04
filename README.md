@@ -20,7 +20,9 @@ lets you read each diff, and decide file by file — or all at once when you're 
 - **Bulk actions**: **Keep all mine** (`chezmoi re-add`) and **Apply all** (`chezmoi apply --force`),
   each behind a confirmation.
 - **Backups**: every apply first copies the local file to
-  `~/.local/state/x99.pantoufles/backups/<timestamp>/` (last 20 sets kept).
+  `~/.local/state/x99.pantoufles/backups/<timestamp>/` (private, `0700`/`0600`; last 20 sets
+  kept). The copy is all or nothing: if it can't be completed (disk full, unsafe directory,
+  more than 512 MiB), the partial set is removed and nothing is applied.
 - **Dotfiles repo**: branch, ahead/behind, uncommitted files, **Pull**
   (`git pull --rebase --autostash`) and **Commit & push** with an optional message
   (an automatic one otherwise), plus one-click lazygit.
@@ -90,6 +92,10 @@ All chezmoi and git calls go through `bin/pantoufles`, a small Python script run
 checked against the current `chezmoi status` before anything touches it. Pushes run
 non-interactively (`GIT_TERMINAL_PROMPT=0`, `ssh -o BatchMode=yes`); if your key needs a
 passphrase that isn't in an agent, push from lazygit instead.
+
+Every call has a deadline (and each command a total time budget); on timeout the whole
+process group is stopped. Output is read with size caps, and very large diffs are cut —
+the panel says so and Merge shows the full file.
 
 ## Remove
 

@@ -42,7 +42,10 @@ def out(name):
     p = os.path.join(d, name)
     if os.path.exists(p): sys.stdout.write(open(p).read())
 cmd = args[0] if args else ""
-if cmd == "status":
+if cmd == "status" and os.environ.get("STUB_STATUS_LINES"):
+    for i in range(int(os.environ["STUB_STATUS_LINES"])):
+        sys.stdout.write("MM .config/generated/file-%06d.conf\\n" % i)
+elif cmd == "status":
     flood = int(os.environ.get("STUB_STDERR_MB", "0"))
     for _ in range(flood):
         sys.stderr.write("e" * (1 << 20))
@@ -198,7 +201,7 @@ class HelperTest(StubCase):
     def test_apply_backs_up_then_applies(self):
         r = self.run_helper("apply", ".config/app.conf")
         self.assertTrue(r["ok"], r)
-        self.assertIn("apply --force -- %s/.config/app.conf" % self.home, self.calls())
+        self.assertIn("apply --force --recursive=false -- %s/.config/app.conf" % self.home, self.calls())
         backups = os.path.join(self.home, ".local", "state", "x99.pantoufles", "backups")
         sets = os.listdir(backups)
         self.assertEqual(len(sets), 1)
@@ -375,6 +378,147 @@ class BackupSafetyTest(StubCase):
             time.sleep(0.1)
         with open(marker) as f:
             self.assertIn("xdg-open %s" % self.state("x99.pantoufles", "backups"), f.read())
+
+
+class AuditTest(StubCase):
+    """Second review round: deadlines, short writes, partial backups, and
+    the issues found auditing the rest of the helper."""
+
+    def helper(self):
+        h = load_helper()
+        h.HOME = self.home
+        h.STATE_BASE = os.path.join(self.home, ".local", "state")
+        h.STATE_DIR = os.path.join(h.STATE_BASE, h.PLUGIN_ID)
+        h.BACKUP_DIR = os.path.join(h.STATE_DIR, "backups")
+        return h
+
+    def backups(self):
+        d = os.path.join(self.home, ".local", "state", "x99.pantoufles", "backups")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    # ---- process deadline
+
+    def test_child_that_closes_its_pipes_cannot_outlive_the_deadline(self):
+        h = self.helper()
+        pidfile = os.path.join(self.tmp.name, "grandchild")
+        script = 'sleep 60 & echo $! > %s; exec >&- 2>&-; sleep 60' % pidfile
+        start = time.monotonic()
+        code, out, err, cut = h.capture(["sh", "-c", script], timeout=1)
+        self.assertLess(time.monotonic() - start, 1 + h.KILL_GRACE)
+        self.assertEqual(code, 124)
+        self.assertIn("timed out", err)
+        with open(pidfile) as f:
+            pid = int(f.read())
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("grandchild %d survived the timeout" % pid)
+
+    def test_command_budget_caps_a_chain_of_calls(self):
+        h = self.helper()
+        h._deadline = time.monotonic() + 0.5
+        start = time.monotonic()
+        h.capture(["sleep", "5"], timeout=60)
+        code, _, err, _ = h.capture(["sleep", "5"], timeout=60)
+        self.assertLess(time.monotonic() - start, 0.5 + h.KILL_GRACE)
+        self.assertEqual(code, 124)
+
+    # ---- backup integrity
+
+    def test_short_writes_still_produce_a_complete_backup(self):
+        h = self.helper()
+        data = os.urandom(200000)
+        with open(os.path.join(self.home, ".config", "app.conf"), "wb") as f:
+            f.write(data)
+        real_write = os.write
+        h.os.write = lambda fd, b: real_write(fd, bytes(b[:7]))  # tiny partial writes
+        try:
+            h.backup([".config/app.conf"])
+        finally:
+            h.os.write = real_write
+        (stamp,) = self.backups()
+        with open(os.path.join(h.BACKUP_DIR, stamp, ".config", "app.conf"), "rb") as f:
+            self.assertEqual(f.read(), data)
+
+    def test_failed_write_removes_the_partial_set_and_blocks_apply(self):
+        h = self.helper()
+        calls = []
+        h.require_target = lambda p: {"path": p, "local": "M", "apply": "M"}
+        h.cz = lambda *a, **k: calls.append(a) or (0, "", "")
+        real_write = os.write
+        def full_disk(fd, b):
+            raise OSError(28, "No space left on device")
+        h.os.write = full_disk
+        try:
+            with self.assertRaises(h.BackupError):
+                h.action(["apply", ".config/app.conf"])
+        finally:
+            h.os.write = real_write
+        self.assertEqual(calls, [], "applied after a failed backup")
+        self.assertEqual(self.backups(), [])
+
+    def test_zero_byte_write_is_an_error(self):
+        h = self.helper()
+        real_write = os.write
+        h.os.write = lambda fd, b: 0
+        try:
+            with self.assertRaises(h.BackupError):
+                h.backup([".config/app.conf"])
+        finally:
+            h.os.write = real_write
+        self.assertEqual(self.backups(), [])
+
+    def test_oversized_backup_is_refused_before_copying(self):
+        h = self.helper()
+        h.BACKUP_MAX_BYTES = 4
+        with self.assertRaises(h.BackupError):
+            h.backup([".config/app.conf"])
+        self.assertEqual(self.backups(), [])
+
+    def test_source_swapped_for_a_fifo_does_not_hang(self):
+        h = self.helper()
+        src = os.path.join(self.home, ".config", "app.conf")
+        st = os.lstat(src)
+        os.remove(src)
+        os.mkfifo(src)
+        out = os.open(self.tmp.name, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            start = time.monotonic()
+            with self.assertRaises(h.BackupError):
+                h.copy_regular(src, ".config/app.conf", st, out, "copy")
+            self.assertLess(time.monotonic() - start, 2)
+        finally:
+            os.close(out)
+
+    # ---- found in the audit
+
+    def test_apply_all_refuses_a_status_it_could_not_read_in_full(self):
+        r = self.run_helper("apply-all", STUB_STATUS_LINES="40000")
+        self.assertFalse(r["ok"])
+        self.assertIn("more output", r["message"])
+        self.assertFalse(any(c.startswith("apply") for c in self.calls()))
+
+    def test_single_readd_is_not_recursive(self):
+        self.run_helper("readd", ".config/app.conf")
+        self.assertIn("re-add --recursive=false -- %s/.config/app.conf" % self.home, self.calls())
+
+    def test_parse_git_ignores_cut_lines(self):
+        h = self.helper()
+        info = h.parse_git("# branch.head main\n1 .M N...\n2 R. x\nu UU\n? new\n")
+        self.assertEqual(info["dirty"], [{"code": "??", "path": "new"}])
+
+    def test_quoted_diff_names_are_skipped(self):
+        h = self.helper()
+        self.assertEqual(h.diff_path('diff --git "a/caf\\303\\251" "b/caf\\303\\251"'), "")
+
+    def test_commit_message_is_bounded(self):
+        self.run_helper("commit-push", "x" * 10000)
+        (commit,) = [c for c in self.calls() if c.startswith("git -- commit -m")]
+        self.assertLessEqual(len(commit), len("git -- commit -m ") + 2000)
 
 
 def load_helper():

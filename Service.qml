@@ -123,6 +123,22 @@ Item {
     onTriggered: root.lastResult = null
   }
 
+  // Watchdogs: the helper enforces its own time budget (150 s for a
+  // snapshot, at most 900 s for an action) and kills what it started; if it
+  // still hasn't exited a minute later, stop it so the widget never stays
+  // stuck refreshing or busy.
+  Timer {
+    interval: 210 * 1000
+    running: snapshotProcess.running
+    onTriggered: snapshotProcess.running = false
+  }
+
+  Timer {
+    interval: 960 * 1000
+    running: actionProcess.running
+    onTriggered: actionProcess.running = false
+  }
+
   Process {
     id: snapshotProcess
     stdout: StdioCollector { id: snapshotOut; waitForEnd: true }

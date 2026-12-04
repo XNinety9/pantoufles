@@ -617,6 +617,7 @@ Panel {
               TextField {
                 id: commitInput
                 width: parent.width
+                maximumLength: 2000
                 foreground: root.foreground
                 placeholderText: strings.t("repo.messagePlaceholder")
                 text: root.commitMessage

@@ -53,8 +53,29 @@ STDERR_LIMIT = 64 << 10         # 64 KiB, only the tail of an error is shown
 DIFF_CAPTURE_LIMIT = 4 << 20    # 4 MiB of raw `chezmoi diff`
 TOTAL_DIFF_ROWS = 4000          # rows across all files in one snapshot
 MAX_OUTPUT_BYTES = 3 << 20      # serialized snapshot ceiling
+BACKUP_MAX_BYTES = 512 << 20    # one backup set; larger applies are refused
+MAX_MESSAGE_CHARS = 2000        # commit message
+
+# Wall-clock budget per command, on top of each call's own timeout, so a
+# sequence of slow calls can't add up. The panel's watchdog sits above this.
+COMMAND_BUDGET = {"snapshot": 150, "apply-all": 900, "readd-all": 600}
+DEFAULT_BUDGET = 300
+KILL_GRACE = 5
 
 CHEZMOI = os.environ.get("CHEZMOI_PANEL_BIN", "chezmoi")
+
+_deadline = None
+
+
+def within_budget(timeout):
+    """`timeout`, shortened to what is left of the command's budget."""
+    if _deadline is None:
+        return timeout
+    return max(0.0, min(timeout, _deadline - time.monotonic()))
+
+
+class Truncated(RuntimeError):
+    pass
 
 
 def env():
@@ -73,13 +94,21 @@ def capture(args, timeout=60, limit=STDOUT_LIMIT, err_limit=STDERR_LIMIT):
     Returns (code, stdout, stderr, truncated). Once stdout passes `limit`
     the process is killed and `truncated` is True; stdout then ends at the
     last complete line. stderr beyond `err_limit` is read and discarded so
-    the child never blocks on a full pipe.
+    the child never blocks on a full pipe. The deadline covers the whole
+    run, including the wait for exit after the pipes close; on timeout the
+    child's whole process group (git, ssh, age…) is killed.
     """
+    timeout = within_budget(timeout)
+    if timeout <= 0:
+        return 124, "", "time budget exhausted before %s" % " ".join(args[:3]), False
     try:
         p = subprocess.Popen(args, cwd=HOME, env=env(), stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True)
     except FileNotFoundError:
         return 127, "", "%s: command not found" % args[0], False
+    except OSError as e:
+        return 126, "", "%s: %s" % (args[0], e.strerror or e), False
     out_fd, err_fd = p.stdout.fileno(), p.stderr.fileno()
     caps = {out_fd: limit, err_fd: err_limit}
     bufs = {out_fd: bytearray(), err_fd: bytearray()}
@@ -105,22 +134,54 @@ def capture(args, timeout=60, limit=STDOUT_LIMIT, err_limit=STDERR_LIMIT):
                 if len(chunk) > room and fd == out_fd:
                     truncated = True
                     break
-    if truncated or timed_out:
-        p.kill()
     p.stdout.close()
     p.stderr.close()
-    code = p.wait()
+    code = None
+    if not (truncated or timed_out):
+        try:
+            code = p.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            # Pipes closed but the process lives on (daemonized child,
+            # stuck credential helper…).
+            timed_out = True
+    if code is None:
+        kill_group(p)
+        code = p.returncode
     out = bufs[out_fd].decode("utf-8", "replace")
     err = bufs[err_fd].decode("utf-8", "replace")
     if truncated:
         out = out[: out.rfind("\n") + 1]
     if timed_out:
-        return 124, out, "%s timed out after %ss" % (" ".join(args[:3]), timeout), truncated
+        return 124, out, "%s timed out after %ds" % (" ".join(args[:3]), round(timeout)), truncated
     return code, out, err, truncated
+
+
+def kill_group(p):
+    """Kill the child's process group and reap it, bounded by KILL_GRACE."""
+    try:
+        os.killpg(p.pid, 9)
+    except (ProcessLookupError, PermissionError):
+        try:
+            p.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        p.wait(timeout=KILL_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def run(args, timeout=60, limit=STDOUT_LIMIT):
     return capture(args, timeout=timeout, limit=limit)[:3]
+
+
+def run_complete(args, timeout=60, limit=STDOUT_LIMIT):
+    """Like run(), but refuse output that was cut by the capture limit."""
+    code, out, err, truncated = capture(args, timeout=timeout, limit=limit)
+    if truncated:
+        raise Truncated("%s produced more output than Pantoufles reads (%d MiB)"
+                        % (" ".join(args[-2:]), limit >> 20))
+    return code, out, err
 
 
 def cz(*args, timeout=60):
@@ -171,8 +232,12 @@ def kind_for(apply_code, local_code):
 
 
 def diff_path(header):
-    """Target path from a "diff --git a/<p> b/<p>" header."""
+    """Target path from a "diff --git a/<p> b/<p>" header ("" if quoted)."""
     rest = header[len("diff --git "):]
+    if rest.startswith('"'):
+        # git quotes names with control or non-ASCII bytes; such a file is
+        # listed without a diff rather than mismatched.
+        return ""
     half = len(rest) // 2
     return rest[2:half] if len(rest) > half and rest[half] == " " else rest.split(" b/", 1)[0][2:]
 
@@ -260,15 +325,19 @@ def parse_git(text):
                 except ValueError:
                     pass
         elif line.startswith("1 ") or line.startswith("2 "):
-            parts = line.split(" ")
-            xy = parts[1]
-            path = line.split(" ", 8)[8] if line.startswith("1 ") else line.split(" ", 9)[9].split("\t")[0]
-            info["dirty"].append({"code": xy.replace(".", " ").strip() or "M", "path": clip(path, 200)})
+            fields = line.split(" ", 8) if line.startswith("1 ") else line.split(" ", 9)
+            if len(fields) < (9 if line.startswith("1 ") else 10):
+                continue  # malformed or cut line
+            path = fields[-1].split("\t")[0]
+            info["dirty"].append({"code": fields[1].replace(".", " ").strip() or "M", "path": clip(path, 200)})
         elif line.startswith("? "):
             info["dirty"].append({"code": "??", "path": clip(line[2:], 200)})
         elif line.startswith("u "):
-            info["dirty"].append({"code": "UU", "path": clip(line.split(" ", 10)[-1], 200)})
-    info["dirty"] = info["dirty"][:MAX_FILES]
+            fields = line.split(" ", 10)
+            if len(fields) == 11:
+                info["dirty"].append({"code": "UU", "path": clip(fields[10], 200)})
+        if len(info["dirty"]) >= MAX_FILES:
+            break
     return info
 
 
@@ -344,7 +413,9 @@ def snapshot(max_lines):
 
 
 def current_entries():
-    code, out, err = cz("status", timeout=60)
+    """Every path chezmoi would change. Refuses a cut status: apply-all
+    must not overwrite files it couldn't list (and back up)."""
+    code, out, err = run_complete([CHEZMOI, "--no-tty", "--color=false", "--no-pager", "status"], timeout=60)
     if code != 0:
         raise RuntimeError(short_error(err, out) or "chezmoi status failed")
     return {e["path"]: e for e in parse_status(out)}
@@ -421,60 +492,121 @@ def private_tree(*names):
     return fd
 
 
+class BackupError(RuntimeError):
+    pass
+
+
+def write_all(fd, data):
+    """os.write until every byte is written; a 0-byte write is an error."""
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise BackupError("write made no progress")
+        view = view[n:]
+
+
 def copy_into(root_fd, rel):
-    """Copy ~/rel to <root_fd>/rel without following links on either side."""
+    """Copy ~/rel to <root_fd>/rel without following links on either side.
+
+    Returns the bytes copied. The source must still be the regular file
+    that was checked (same device and inode, opened without blocking, so a
+    FIFO swapped in can't hang the copy) and every byte read must reach the
+    backup, which is fsync'ed along with the directories leading to it.
+    """
     parts = rel.split("/")
-    dfd = os.dup(root_fd)
+    chain = [os.dup(root_fd)]
     try:
         for name in parts[:-1]:
-            nfd = open_private_dir(dfd, name)
-            os.close(dfd)
-            dfd = nfd
+            chain.append(open_private_dir(chain[-1], name))
+        dfd = chain[-1]
         src = os.path.join(HOME, rel)
         st = os.lstat(src)
         name = parts[-1]
+        copied = 0
         if stat.S_ISLNK(st.st_mode):
             os.symlink(os.readlink(src), name, dir_fd=dfd)
         elif stat.S_ISREG(st.st_mode):
-            sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            try:
-                ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                              0o600, dir_fd=dfd)
-                try:
-                    while True:
-                        chunk = os.read(sfd, 1 << 16)
-                        if not chunk:
-                            break
-                        os.write(ofd, chunk)
-                    os.utime(ofd, ns=(st.st_atime_ns, st.st_mtime_ns))
-                finally:
-                    os.close(ofd)
-            finally:
-                os.close(sfd)
+            copied = copy_regular(src, rel, st, dfd, name)
+        # directories, sockets…: nothing apply could lose
+        for fd in reversed(chain):
+            os.fsync(fd)
+        return copied
     finally:
-        os.close(dfd)
+        for fd in chain:
+            os.close(fd)
+
+
+def copy_regular(src, rel, st, dfd, name):
+    """Copy one regular file into dfd/name; every byte checked, fsync'ed."""
+    sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        sst = os.fstat(sfd)
+        if not stat.S_ISREG(sst.st_mode) or (sst.st_dev, sst.st_ino) != (st.st_dev, st.st_ino):
+            raise BackupError("%s changed while it was being backed up" % rel)
+        ofd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      0o600, dir_fd=dfd)
+        try:
+            copied = 0
+            while True:
+                chunk = os.read(sfd, 1 << 16)
+                if not chunk:
+                    break
+                write_all(ofd, chunk)
+                copied += len(chunk)
+            if copied != sst.st_size or os.fstat(ofd).st_size != copied:
+                raise BackupError("%s: incomplete copy (%d of %d bytes)" % (rel, copied, sst.st_size))
+            os.utime(ofd, ns=(sst.st_atime_ns, sst.st_mtime_ns))
+            os.fsync(ofd)
+        finally:
+            os.close(ofd)
+        return copied
+    finally:
+        os.close(sfd)
 
 
 def backup(paths):
     """Copy local files that apply is about to overwrite or delete.
 
-    Raises if the backup tree can't be made private, so nothing is applied
-    without the backup the panel promises.
+    All or nothing: if the tree can't be made private, the set is larger
+    than BACKUP_MAX_BYTES, or any byte fails to reach disk, the partial set
+    is removed and BackupError/UnsafeState is raised — the caller then
+    doesn't apply.
     """
     existing = [p for p in paths if valid_target(p) and os.path.lexists(os.path.join(HOME, p))]
     if not existing:
         return ""
+    total = 0
+    for p in existing:
+        st = os.lstat(os.path.join(HOME, p))
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
+    if total > BACKUP_MAX_BYTES:
+        raise BackupError("backup would be %d MiB (limit %d MiB) — apply it with chezmoi directly"
+                          % (total >> 20, BACKUP_MAX_BYTES >> 20))
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     backups_fd = private_tree(PLUGIN_ID, "backups")
     try:
         os.mkdir(stamp, 0o700, dir_fd=backups_fd)
-        stamp_fd = open_private_dir(backups_fd, stamp, create=False)
+        done = False
         try:
-            for p in existing:
-                copy_into(stamp_fd, p)
+            stamp_fd = open_private_dir(backups_fd, stamp, create=False)
+            try:
+                copied = 0
+                for p in existing:
+                    copied += copy_into(stamp_fd, p)
+                    if copied > BACKUP_MAX_BYTES:
+                        raise BackupError("backup grew past %d MiB while copying" % (BACKUP_MAX_BYTES >> 20))
+            finally:
+                os.close(stamp_fd)
+            os.fsync(backups_fd)
+            done = True
         finally:
-            os.close(stamp_fd)
+            if not done:
+                shutil.rmtree(stamp, dir_fd=backups_fd, ignore_errors=True)
         prune_backups(backups_fd)
+    except OSError as e:
+        raise BackupError("backup failed, nothing applied: %s" % (e.strerror or e))
     finally:
         os.close(backups_fd)
     return os.path.join(BACKUP_DIR, stamp)
@@ -511,14 +643,16 @@ def action(argv):
         if e["apply"] == "R":
             raise RuntimeError("scripts only run with Apply all")
         backup([arg])
-        code, out, err = cz("apply", "--force", "--", os.path.join(HOME, arg), timeout=120)
+        # --recursive=false: on a directory entry, only that entry — never
+        # its children, which weren't backed up.
+        code, out, err = cz("apply", "--force", "--recursive=false", "--", os.path.join(HOME, arg), timeout=120)
         return code == 0, short_error(err, out)
 
     if verb == "readd":
         e = require_target(arg)
         if e["apply"] in ("A", "R"):
             raise RuntimeError("nothing on this machine to save")
-        code, out, err = cz("re-add", "--", os.path.join(HOME, arg), timeout=120)
+        code, out, err = cz("re-add", "--recursive=false", "--", os.path.join(HOME, arg), timeout=120)
         if code == 0:
             # re-add silently skips templates; say so instead of claiming success.
             if arg in {e["path"] for e in parse_status(cz("status")[1])}:
@@ -552,7 +686,7 @@ def action(argv):
         names = [n for n in staged.splitlines() if n]
         committed = False
         if names:
-            message = arg.strip() or default_message(names)
+            message = arg.strip()[:MAX_MESSAGE_CHARS] or default_message(names)
             code, out, err = git("commit", "-m", message, timeout=60)
             if code != 0:
                 return False, short_error(err, out)
@@ -611,7 +745,8 @@ def write_shim(name, body):
         ofd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                       0o700, dir_fd=fd)
         try:
-            os.write(ofd, body.encode())
+            write_all(ofd, body.encode())
+            os.fsync(ofd)
         finally:
             os.close(ofd)
         os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
@@ -677,36 +812,42 @@ def default_message(names):
     return "Update %s%s (from %s)" % (shown, more, host)
 
 
+def emit(text):
+    try:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        pass  # the panel went away; nothing to report to
+
+
 def main(argv):
+    global _deadline
     if not argv:
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    if argv[0] == "snapshot":
+    verb = argv[0]
+    if verb != "term":  # interactive commands take as long as the user does
+        _deadline = time.monotonic() + COMMAND_BUDGET.get(verb, DEFAULT_BUDGET)
+    if verb == "snapshot":
         try:
             n = int(argv[1]) if len(argv) > 1 else DEFAULT_MAX_DIFF_LINES
         except ValueError:
             n = DEFAULT_MAX_DIFF_LINES
-        print(fit_output(snapshot(max(20, min(n, 5000)))))
-        return 0
-    if argv[0] == "open-backups":
         try:
-            ok, message = open_backups()
-        except (RuntimeError, OSError) as e:
-            ok, message = False, str(e)
-        print(json.dumps({"ok": ok, "message": message}))
+            emit(fit_output(snapshot(max(20, min(n, 5000)))))
+        except (RuntimeError, OSError, ValueError) as e:
+            emit(json.dumps({"ok": False, "installed": True, "error": clip(str(e), 300)}))
         return 0
-    if argv[0] == "term":
+    if verb == "term":
         if len(argv) != 3:
             print("usage: pantoufles term merge|edit <target>", file=sys.stderr)
             return 2
         return terminal(argv[1], argv[2])
     try:
-        ok, message = action(argv)
-    except RuntimeError as e:
-        ok, message = False, str(e)
-    except OSError as e:
-        ok, message = False, "%s" % e
-    print(json.dumps({"ok": ok, "message": message}))
+        ok, message = open_backups() if verb == "open-backups" else action(argv)
+    except (RuntimeError, OSError) as e:
+        ok, message = False, clip(str(e), 300)
+    emit(json.dumps({"ok": ok, "message": message}))
     return 0
 
 

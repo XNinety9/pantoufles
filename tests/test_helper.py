@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+import sys
 import subprocess
 import tempfile
 import textwrap
@@ -53,6 +54,12 @@ elif cmd == "git":
         print("1 .M N... 100644 100644 100644 aa bb dot_zshrc")
         print("? dot_new")
     elif g[:2] == ["diff", "--cached"]: print("dot_zshrc")
+elif cmd == "dump-config":
+    print('{"merge": {"command": "%s"}}' % os.environ.get("STUB_MERGE", "vimdiff"))
+elif cmd == "merge":
+    import shutil
+    tool = os.environ.get("STUB_MERGE", "vimdiff")
+    with open(log, "a") as f: f.write("merge-tool %s\\n" % shutil.which(tool))
 elif cmd in ("apply", "re-add", "forget"): pass
 """
 
@@ -79,17 +86,69 @@ class HelperTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_helper(self, *args):
+    def run_helper(self, *args, raw=False, **extra):
         env = dict(os.environ, HOME=self.home, CHEZMOI_PANEL_BIN=self.stub,
                    STUB_DIR=self.stub_dir, STUB_LOG=self.log,
-                   XDG_STATE_HOME=os.path.join(self.home, ".local", "state"))
+                   XDG_STATE_HOME=os.path.join(self.home, ".local", "state"), **extra)
         p = subprocess.run(["python3", "-I", HELPER] + list(args), env=env,
-                           capture_output=True, text=True, timeout=30)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        if raw:
+            return p
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout)
 
+    def isolated_path(self, *tools):
+        """A PATH holding python3 and the named fake tools, nothing else."""
+        bindir = os.path.join(self.tmp.name, "bin")
+        os.makedirs(bindir, exist_ok=True)
+        os.symlink(sys.executable, os.path.join(bindir, "python3"))
+        for t in tools:
+            path = os.path.join(bindir, t)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(path, 0o755)
+        return bindir
+
+    # ---- merge / edit in a terminal
+
+    def test_merge_shims_vimdiff_with_nvim_when_missing(self):
+        p = self.run_helper("term", "merge", ".config/app.conf", raw=True, PATH=self.isolated_path("nvim"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("merge -- %s/.config/app.conf" % self.home, self.calls())
+        shim = os.path.join(self.home, ".local", "state", "x99.pantoufles", "shims", "vimdiff")
+        self.assertIn("merge-tool %s" % shim, self.calls())
+        with open(shim) as f:
+            self.assertIn('exec nvim -d "$@"', f.read())
+        self.assertIn("nvim -d", p.stdout)
+
+    def test_merge_keeps_a_configured_tool(self):
+        p = self.run_helper("term", "merge", ".config/app.conf", raw=True,
+                            PATH=self.isolated_path("meld"), STUB_MERGE="meld")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("merge-tool %s" % os.path.join(self.tmp.name, "bin", "meld"), self.calls())
+
+    def test_merge_explains_a_missing_tool_instead_of_vanishing(self):
+        p = self.run_helper("term", "merge", ".config/app.conf", raw=True, PATH=self.isolated_path())
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("merge tool 'vimdiff' not found", p.stdout)
+        self.assertFalse(any(c.startswith("merge") for c in self.calls()))
+
+    def test_merge_rejects_unknown_and_missing_files(self):
+        for bad in ["../etc/passwd", ".bashrc", ".config/new.conf"]:
+            p = self.run_helper("term", "merge", bad, raw=True, PATH=self.isolated_path("nvim") if bad == "../etc/passwd" else os.environ["PATH"])
+            self.assertNotEqual(p.returncode, 0, bad)
+        self.assertFalse(any(c.startswith("merge") for c in self.calls()))
+
+    def test_edit_runs_chezmoi_edit(self):
+        p = self.run_helper("term", "edit", ".zshrc", raw=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("edit -- %s/.zshrc" % self.home, self.calls())
+
     def calls(self):
-        return open(self.log).read().splitlines() if os.path.exists(self.log) else []
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return f.read().splitlines()
 
     def test_snapshot_shapes_files_and_git(self):
         d = self.run_helper("snapshot")
@@ -161,7 +220,8 @@ class QmlPlainTextTest(unittest.TestCase):
     DYNAMIC = re.compile(r"\b(file|modelData|parts|body|lastError|resultText|git|strings|label|message)\b")
 
     def test_dynamic_text_is_plain(self):
-        src = open(os.path.join(PLUGIN, "Panel.qml")).read()
+        with open(os.path.join(PLUGIN, "Panel.qml")) as f:
+            src = f.read()
         lines = src.splitlines()
         problems = []
         for i, line in enumerate(lines):

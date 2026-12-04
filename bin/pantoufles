@@ -13,6 +13,7 @@ never builds a shell command. Paths coming from the panel are checked against
   pantoufles readd-all                 chezmoi re-add
   pantoufles pull                      git pull --rebase --autostash in the source
   pantoufles commit-push [message]     git add -A, commit, push the source
+  pantoufles term merge|edit <target>  interactive chezmoi merge/edit (in a terminal)
 
 Actions print one JSON line: {"ok": bool, "message": str}.
 """
@@ -367,6 +368,92 @@ def action(argv):
     raise RuntimeError("unknown action %s" % verb)
 
 
+# ---------------------------------------------------------------- terminal
+
+
+def merge_env():
+    """Environment for `chezmoi merge`, with a vimdiff shim when needed.
+
+    chezmoi's default merge tool is vimdiff, which Omarchy doesn't ship
+    (it has nvim). When the configured tool is vimdiff and it is missing,
+    put a `vimdiff` that runs `nvim -d` first on PATH. A custom
+    merge.command is left alone.
+    """
+    e = dict(os.environ)
+    code, out, _ = cz("dump-config", "--format=json", timeout=20)
+    command = "vimdiff"
+    if code == 0:
+        try:
+            command = (json.loads(out).get("merge") or {}).get("command") or "vimdiff"
+        except ValueError:
+            pass
+    if shutil.which(command, path=e.get("PATH")):
+        return e, ""
+    if os.path.basename(command) == "vimdiff" and shutil.which("nvim", path=e.get("PATH")):
+        shim_dir = os.path.join(STATE_DIR, "shims")
+        os.makedirs(shim_dir, mode=0o700, exist_ok=True)
+        shim = os.path.join(shim_dir, "vimdiff")
+        with open(shim, "w") as f:
+            f.write('#!/bin/sh\nexec nvim -d "$@"\n')
+        os.chmod(shim, 0o755)
+        e["PATH"] = shim_dir + os.pathsep + e.get("PATH", "")
+        return e, "nvim -d"
+    raise RuntimeError(
+        "merge tool %r not found — install it or set merge.command in chezmoi's config" % command
+    )
+
+
+def pause(message):
+    print("\n" + message)
+    if sys.stdin.isatty():
+        try:
+            input("Press Enter to close… ")
+        except EOFError:
+            pass
+
+
+def refresh_panel():
+    try:
+        subprocess.run(["omarchy-shell", "-q", "x99.pantoufles", "refresh"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def terminal(verb, path):
+    """Run an interactive chezmoi command in the terminal the panel opened."""
+    try:
+        e = require_target(path)
+        target = os.path.join(HOME, path)
+        if verb == "merge":
+            if e["apply"] in ("A", "D", "R"):
+                raise RuntimeError("nothing to merge for %s" % path)
+            env_, via = merge_env()
+            print("Pantoufles — merging ~/%s%s" % (path, " (with %s)" % via if via else ""))
+            print("Windows: this machine | chezmoi source | chezmoi target.")
+            print("Edit the source (middle) to keep changes in chezmoi, then :wqa to save and quit.\n")
+            args = [CHEZMOI, "merge", "--", target]
+        elif verb == "edit":
+            env_ = dict(os.environ)
+            print("Pantoufles — editing the chezmoi source of ~/%s\n" % path)
+            args = [CHEZMOI, "edit", "--", target]
+        else:
+            raise RuntimeError("unknown terminal action %s" % verb)
+        try:
+            code = subprocess.run(args, cwd=HOME, env=env_).returncode
+        except FileNotFoundError:
+            code = 127
+            print("%s: command not found" % args[0])
+        refresh_panel()
+        if code != 0:
+            pause("chezmoi %s exited with status %d." % (verb, code))
+        return code
+    except RuntimeError as err:
+        pause("Pantoufles: %s" % err)
+        return 1
+
+
 def default_message(names):
     host = os.uname().nodename
     shown = ", ".join(os.path.basename(n) for n in names[:3])
@@ -385,6 +472,11 @@ def main(argv):
             n = DEFAULT_MAX_DIFF_LINES
         print(json.dumps(snapshot(max(20, min(n, 5000)))))
         return 0
+    if argv[0] == "term":
+        if len(argv) != 3:
+            print("usage: pantoufles term merge|edit <target>", file=sys.stderr)
+            return 2
+        return terminal(argv[1], argv[2])
     try:
         ok, message = action(argv)
     except RuntimeError as e:

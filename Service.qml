@@ -99,10 +99,11 @@ Item {
     Quickshell.execDetached(["omarchy-launch-tui", "--app-id=" + appId].concat(args))
   }
 
-  // Interactive chezmoi commands get a real terminal; when it closes the
-  // panel refreshes on its next open or poll.
-  function merge(path) { openTerminal("org.omarchy.chezmoi-merge", ["chezmoi", "merge", "--", Quickshell.env("HOME") + "/" + path]) }
-  function editSource(path) { openTerminal("org.omarchy.chezmoi-edit", ["chezmoi", "edit", "--", Quickshell.env("HOME") + "/" + path]) }
+  // Interactive chezmoi commands get a real terminal. The helper checks the
+  // path, supplies a merge tool when chezmoi's default (vimdiff) is missing,
+  // keeps the terminal open on failure, and refreshes the panel at the end.
+  function merge(path) { openTerminal("org.omarchy.pantoufles-merge", ["python3", "-I", helper, "term", "merge", String(path)]) }
+  function editSource(path) { openTerminal("org.omarchy.pantoufles-edit", ["python3", "-I", helper, "term", "edit", String(path)]) }
   function openLazygit() { if (sourceDir !== "") openTerminal("org.omarchy.lazygit", ["lazygit", "-p", sourceDir]) }
   function openBackups() {
     if (backupDir === "") return

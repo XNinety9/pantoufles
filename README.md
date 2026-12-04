@@ -35,6 +35,10 @@ lets you read each diff, and decide file by file — or all at once when you're 
 - `python3` (standard library only)
 - `git`, for the repo section
 - Optional: `lazygit` (repo button, middle-click on the bar icon)
+- A merge tool for **Merge…**: chezmoi has no built-in merge and uses `merge.command`
+  (default `vimdiff`). Omarchy ships Neovim but not Vim, so when the configured tool is
+  `vimdiff` and it's missing, Pantoufles runs `nvim -d` instead. Any other `merge.command`
+  is used as is.
 
 ## Install
 

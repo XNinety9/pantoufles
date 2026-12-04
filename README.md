@@ -45,8 +45,9 @@ lets you read each diff, and decide file by file — or all at once when you're 
   action is bound to it: if the destination or its URL changed after it was shown, nothing is
   committed or pushed. It only pushes commits made and checked from the panel, counted against
   that destination, and pushes exactly that commit there
-  (`git push <url> <commit>:<branch>`: fast-forward only, no tags, no HTTP redirects; history is
-  checked as git transfers it, without replacement refs, and grafted or shallow repos aren't pushed). Anything else waiting to be pushed, or a
+  (`git push <url> <commit>:<branch>`: fast-forward only, from the exact branch tip it checked,
+  no tags, no HTTP redirects; history is checked as git transfers it, without replacement refs,
+  and grafted or shallow repos aren't pushed). Your own `pre-push` hook still runs. Anything else waiting to be pushed, or a
   destination the panel can't check (a URL, an unfetched branch), goes through lazygit
   (including panel commits that a later pull rebased, since they get new hashes). A pull that conflicts is undone
   and its cause shown; if only your uncommitted changes conflict with it, they stay in the

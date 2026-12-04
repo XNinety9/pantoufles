@@ -40,6 +40,7 @@ STATE_BASE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "s
 STATE_DIR = os.path.join(STATE_BASE, PLUGIN_ID)
 BACKUP_DIR = os.path.join(STATE_DIR, "backups")
 SHIM_DIR = os.path.join(STATE_DIR, "shims")
+HOOK_DIR = os.path.join(STATE_DIR, "hooks")
 BACKUP_KEEP = 20
 STAMP_RE = re.compile(r"^\d{8}-\d{6}-\d{6}$")
 
@@ -1226,9 +1227,9 @@ def merge_env():
     )
 
 
-def write_shim(name, body):
-    """Atomically (re)write an executable in the verified private shim dir."""
-    fd = private_tree(PLUGIN_ID, "shims")
+def write_shim(name, body, subdir="shims"):
+    """Atomically (re)write an executable in a verified private dir."""
+    fd = private_tree(PLUGIN_ID, subdir)
     tmp = ".%s.%d" % (name, os.getpid())
     try:
         try:
@@ -1393,8 +1394,7 @@ def commit_push(expected, message_arg, push_token=""):
     # remote-tracking ref, which comes from the fetch URL).
     # Grafts and a shallow history make git's view of the graph differ
     # from what a push transfers; replacements are already off (env()).
-    if os.path.lexists(os.path.join(git_dir(), "info", "grafts")) or \
-            git_out("rev-parse", "--is-shallow-repository") != "false":
+    if grafted() or git_out("rev-parse", "--is-shallow-repository") != "false":
         return False, "%s; grafted or shallow history — push from lazygit" % done_text
     url = target["url"]
     tip, err = remote_tip(url, target["dest"])
@@ -1422,11 +1422,57 @@ def commit_push(expected, message_arg, push_token=""):
     # resolve again), no redirects, and fast-forward only: a plain refspec
     # without "+" or any force option, so if the branch moved to something
     # this commit doesn't contain, the remote rejects the push.
+    # And only from the tip that was reviewed: the pre-push gate compares
+    # the tip the push itself sees with `tip`, and the remote applies the
+    # update only if the branch still has the tip that push saw.
     if not redirects_off(url):
         return False, "%s; redirects can't be turned off for this URL — push from lazygit" % done_text
+    gate = push_gate(head, target["dest"], tip)
+    if gate is None:
+        return False, "%s; the push check can't run here — push from lazygit" % done_text
     code, out, err = git("push", "--no-follow-tags", "--recurse-submodules=no", "--", url,
-                         "%s:%s" % (head, target["dest"]), timeout=120, extra_env=no_redirect_env(url))
+                         "%s:%s" % (head, target["dest"]), timeout=120,
+                         extra_env=dict(gate, **config_env(redirect_pairs(url) + [("core.hooksPath", HOOK_DIR)])))
     return code == 0, note if code == 0 else git_error(err, out)
+
+
+def grafted():
+    """True unless git's graft file is known to be absent. Asked of git, so
+    a linked worktree's common dir and GIT_GRAFT_FILE are both honoured."""
+    code, out, _ = git("rev-parse", "--path-format=absolute", "--git-path", "info/grafts", timeout=20)
+    path = out.rstrip("\n")
+    if code != 0 or not os.path.isabs(path):
+        return True
+    return os.path.lexists(path)
+
+
+PRE_PUSH = """#!/bin/sh
+# Pantoufles pre-push gate: the only update allowed out is the one the
+# panel checked (its commit, onto the destination tip it reviewed). Then
+# the repository's own pre-push hook, if any, runs as it would have.
+input=$(cat) || exit 1
+if [ "$input" != "$PANTOUFLES_PUSH_UPDATE" ]; then
+    echo "pantoufles: the destination is no longer at the tip that was checked" >&2
+    exit 1
+fi
+if [ -n "$PANTOUFLES_NEXT_HOOK" ] && [ -f "$PANTOUFLES_NEXT_HOOK" ] && [ -x "$PANTOUFLES_NEXT_HOOK" ]; then
+    printf '%s\\n' "$input" | "$PANTOUFLES_NEXT_HOOK" "$@"
+fi
+"""
+
+
+def push_gate(head, dest, tip):
+    """Environment for a push that git lets out only as head onto `tip`, or
+    None if the gate can't be installed (it must run, or the push doesn't)."""
+    code, out, _ = git("rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", timeout=20)
+    nxt = out.rstrip("\n")
+    if code != 0 or not os.path.isabs(nxt):
+        return None
+    write_shim("pre-push", PRE_PUSH, "hooks")
+    if not os.access(os.path.join(HOOK_DIR, "pre-push"), os.X_OK):
+        return None  # e.g. a noexec state dir: git would skip the hook
+    return {"PANTOUFLES_PUSH_UPDATE": "%s %s %s %s" % (head, head, dest, tip),
+            "PANTOUFLES_NEXT_HOOK": nxt}
 
 
 def git_out(*args, timeout=20):
@@ -1495,19 +1541,29 @@ def rewritten(url):
     return False
 
 
-def no_redirect_env(url):
-    """http.followRedirects=false for this command only, both plain and for
-    this exact URL (a URL-specific setting would otherwise win), so the
-    endpoint that answers the ref query is the one that receives the push."""
+def config_env(pairs):
+    """Command-scope git config (it wins over every config file), added
+    after any GIT_CONFIG_* already in the environment."""
     try:
         n = max(0, int(os.environ.get("GIT_CONFIG_COUNT", "0")))
     except ValueError:
         n = 0
-    e = {"GIT_CONFIG_COUNT": str(n + 2)}
-    for i, key in enumerate(("http.followRedirects", "http.%s.followRedirects" % url)):
+    e = {"GIT_CONFIG_COUNT": str(n + len(pairs))}
+    for i, (key, value) in enumerate(pairs):
         e["GIT_CONFIG_KEY_%d" % (n + i)] = key
-        e["GIT_CONFIG_VALUE_%d" % (n + i)] = "false"
+        e["GIT_CONFIG_VALUE_%d" % (n + i)] = value
     return e
+
+
+def redirect_pairs(url):
+    return [("http.followRedirects", "false"), ("http.%s.followRedirects" % url, "false")]
+
+
+def no_redirect_env(url):
+    """http.followRedirects=false for this command only, both plain and for
+    this exact URL (a URL-specific setting would otherwise win), so the
+    endpoint that answers the ref query is the one that receives the push."""
+    return config_env(redirect_pairs(url))
 
 
 def redirects_off(url):

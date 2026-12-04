@@ -75,6 +75,12 @@ elif cmd == "managed" and "--include=encrypted" in args and os.environ.get("STUB
 elif cmd == "managed":
     if "--include=templates" in args: print(".zshrc")
     if "--include=encrypted" in args: print(os.environ.get("STUB_ENCRYPTED", ".config/new.conf"))
+elif cmd == "git" and os.environ.get("STUB_REAL_GIT") and os.environ.get("STUB_AFTER_LSREMOTE") \
+        and "ls-remote" in args:
+    import subprocess
+    code = subprocess.call(["git", "-C", os.environ["STUB_REAL_GIT"]] + args[2:])
+    subprocess.check_call(os.environ["STUB_AFTER_LSREMOTE"], shell=True)
+    sys.exit(code)
 elif cmd == "git" and os.environ.get("STUB_REAL_GIT"):
     os.execvp("git", ["git", "-C", os.environ["STUB_REAL_GIT"]] + args[2:])
 elif cmd == "git":
@@ -122,6 +128,8 @@ elif cmd == "git":
         print("2" * 40)
     elif g[:1] == ["rev-list"]:
         print("2" * 40)
+    elif g[:1] == ["rev-parse"] and "--git-path" in g:
+        print(os.path.join(os.environ.get("STUB_GITDIR") or os.path.join(d, "gitdir-none"), g[-1]))
     elif g[:1] == ["rev-parse"]:
         if os.environ.get("STUB_REVPARSE") == "fail":
             sys.stderr.write("fatal: unable to read index\\n"); sys.exit(128)
@@ -1246,6 +1254,60 @@ class CommitIndexTest(StubCase):
         r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
         self.assertFalse(r["ok"])
         self.assertIn("shallow", r["message"])
+
+    def test_grafts_of_a_linked_worktree_are_found(self):
+        # git reads info/grafts from the common dir, not .git/worktrees/<name>
+        wt = os.path.join(self.tmp.name, "wt")
+        self.g("switch", "-q", "--detach")
+        self.g("worktree", "add", "-q", wt, "main")
+        with open(os.path.join(wt, "dot_a"), "w") as f:
+            f.write("a2\n")
+        open(os.path.join(self.repo, ".git", "info", "grafts"), "w").close()
+        env = dict(STUB_REAL_GIT=wt, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        g = self.run_helper("snapshot", **env)["git"]
+        r = self.run_helper("commit-push", g["fingerprint"], "msg", g["push"]["token"], **env)
+        self.assertFalse(r["ok"])
+        self.assertIn("grafted", r["message"])
+        self.assertEqual(self.g("log", "--format=%s", "main", cwd=self.remote), "init\n")
+        # without the graft file the same worktree pushes
+        os.remove(os.path.join(self.repo, ".git", "info", "grafts"))
+        with open(os.path.join(wt, "dot_a"), "w") as f:
+            f.write("a3\n")
+        g = self.run_helper("snapshot", **env)["git"]
+        r = self.run_helper("commit-push", g["fingerprint"], "", g["push"]["token"], **env)
+        self.assertTrue(r["ok"], r)
+
+    def test_rewound_destination_is_not_pushed_onto(self):
+        # The branch is rewound to an earlier ancestor between the tip check
+        # and the push: a fast-forward from there would carry commits outside
+        # the reviewed range, so the push must be refused.
+        init = self.g("rev-parse", "HEAD").strip()
+        self.write("dot_a", "a2\n")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "one")
+        self.assertTrue(r["ok"], r)
+        self.write("dot_a", "a3\n")
+        g = self.snapshot_git()
+        r = self.run_helper("commit-push", g["fingerprint"], "two", self.token, STUB_REAL_GIT=self.repo,
+                            GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                            GIT_COMMITTER_EMAIL="t@t",
+                            STUB_AFTER_LSREMOTE="git -C '%s' update-ref refs/heads/main %s" % (self.remote, init))
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.g("rev-parse", "main", cwd=self.remote).strip(), init)
+
+    def test_repository_pre_push_hook_still_runs(self):
+        hook = os.path.join(self.repo, ".git", "hooks", "pre-push")
+        seen = os.path.join(self.tmp.name, "seen")
+        with open(hook, "w") as f:
+            f.write("#!/bin/sh\ncat > '%s'\nexit 1\n" % seen)
+        os.chmod(hook, 0o755)
+        self.write("dot_a", "a2\n")
+        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        head = self.g("rev-parse", "HEAD").strip()
+        with open(seen) as f:
+            self.assertEqual(f.read().split()[:3], [head, head, "refs/heads/main"])
+        self.assertEqual(self.g("log", "--format=%s", "main", cwd=self.remote), "init\n")
 
     def test_push_destination_changed_after_snapshot_refuses(self):
         fork = os.path.join(self.tmp.name, "fork.git")

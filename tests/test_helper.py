@@ -1,6 +1,8 @@
 """Tests for bin/pantoufles. Run: python3 -I -m unittest discover -s tests"""
 
 import json
+import glob
+import signal
 import os
 import re
 import stat
@@ -93,10 +95,24 @@ elif cmd == "git":
         print("t" * 40)
     elif g[:1] == ["symbolic-ref"]:
         print("refs/heads/main")
-    elif g[:2] == ["config", "--get"]:
-        print({"branch.main.remote": os.environ.get("STUB_REMOTE", "origin"),
-               "branch.main.merge": "refs/heads/main"}.get(g[2], ""))
-    elif g[-1:] == ["@{upstream}^{commit}"]:
+    elif g[:1] == ["config"]:
+        v = {"branch.main.remote": os.environ.get("STUB_REMOTE", "origin"),
+             "branch.main.merge": "refs/heads/main",
+             "remote.origin.url": "https://u:secret@example.invalid/dots.git",
+             "remote.origin.fetch": "+refs/heads/*:refs/remotes/origin/*"}.get(g[-1], "")
+        if not v: sys.exit(1)
+        print(v)
+    elif g[:2] == ["rev-parse", "--symbolic-full-name"]:
+        print("refs/remotes/origin/main")
+    elif g[:2] == ["remote", "get-url"]:
+        print(os.environ.get("STUB_PUSHURL", "https://u:secret@example.invalid/dots.git"))
+    elif g[:2] == ["rev-list", "--count"]:
+        print("1")
+    elif g[:1] == ["ls-remote"]:
+        print("%s\trefs/heads/main" % ("1" * 40))
+    elif g[:1] in (["cat-file"], ["merge-base"]):
+        pass
+    elif g[-1:] == ["refs/remotes/origin/main^{commit}"]:
         print("1" * 40)
     elif g[-1:] in (["HEAD"], ["HEAD^{commit}"]) and g[:1] == ["rev-parse"]:
         print("2" * 40)
@@ -273,21 +289,33 @@ class HelperTest(StubCase):
         self.assertIn("Merge", r["message"])
 
     def test_commit_push_uses_default_message_and_pushes(self):
-        fp = self.run_helper("snapshot")["git"]["fingerprint"]
-        r = self.run_helper("commit-push", fp, "")
+        g = self.run_helper("snapshot")["git"]
+        self.assertEqual((g["push"]["remote"], g["push"]["branch"]), ("origin", "main"))
+        self.assertNotIn("secret", g["push"]["url"])
+        r = self.run_helper("commit-push", g["fingerprint"], "", g["push"]["token"])
         self.assertTrue(r["ok"], r)
         calls = self.calls()
         commit = [c for c in calls if c.startswith("git -- commit -q -m")]
         self.assertEqual(len(commit), 1)
         self.assertRegex(commit[0], r"Update dot_zshrc")
-        self.assertIn("git -- push --no-follow-tags --recurse-submodules=no -- origin %s:refs/heads/main"
-                      % ("2" * 40), calls)
+        self.assertIn("git -- push --no-follow-tags --recurse-submodules=no "
+                      "--force-with-lease=refs/heads/main:%s -- https://u:secret@example.invalid/dots.git "
+                      "%s:refs/heads/main" % ("1" * 40, "2" * 40), calls)
 
     def test_push_never_uses_a_local_upstream(self):
-        fp = self.run_helper("snapshot")["git"]["fingerprint"]
-        r = self.run_helper("commit-push", fp, "", STUB_REMOTE=".")
+        g = self.run_helper("snapshot", STUB_REMOTE=".")["git"]
+        self.assertIn("error", g["push"])
+        r = self.run_helper("commit-push", g["fingerprint"], "", "", STUB_REMOTE=".")
         self.assertFalse(r["ok"])
         self.assertFalse(any(c.startswith("git -- push") for c in self.calls()))
+
+    def test_changed_push_url_refuses_before_committing(self):
+        g = self.run_helper("snapshot")["git"]
+        r = self.run_helper("commit-push", g["fingerprint"], "", g["push"]["token"],
+                            STUB_PUSHURL="https://example.invalid/elsewhere.git")
+        self.assertFalse(r["ok"])
+        self.assertIn("destination changed", r["message"])
+        self.assertFalse(any(c.startswith("git -- commit") or c.startswith("git -- push") for c in self.calls()))
 
 
 class BudgetTest(StubCase):
@@ -961,11 +989,15 @@ class CommitIndexTest(StubCase):
             f.write(text)
 
     def helper(self, *args):
+        if args[:1] == ("commit-push",) and len(args) == 3:
+            args = args + (getattr(self, "token", ""),)
         return self.run_helper(*args, STUB_REAL_GIT=self.repo, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
                                GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
 
     def snapshot_git(self):
-        return self.helper("snapshot")["git"]
+        g = self.helper("snapshot")["git"]
+        self.token = g.get("push", {}).get("token", "")
+        return g
 
     def test_lists_every_untracked_file_and_commits_exactly_it(self):
         self.write("dot_a", "a2\n")
@@ -1095,19 +1127,92 @@ class CommitIndexTest(StubCase):
         self.assertEqual(self.g("diff", "--cached", "--name-only", "--", "dot_c"), "")
         self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "index.lock")))
 
-    def test_push_ignores_push_configuration(self):
-        self.g("config", "remote.origin.push", "refs/heads/main:refs/heads/elsewhere")
+    def test_push_goes_to_the_configured_push_remote_only(self):
+        fork = os.path.join(self.tmp.name, "fork.git")
+        self.g("init", "-q", "--bare", "-b", "main", fork, cwd=self.tmp.name)
+        self.g("remote", "add", "fork", fork)
+        self.g("push", "-q", "fork", "main")
+        self.g("fetch", "-q", "fork")
+        self.g("config", "branch.main.pushRemote", "fork")
         self.g("config", "push.followTags", "true")
         self.g("config", "push.default", "matching")
-        self.g("config", "branch.main.pushRemote", "nowhere")
         self.g("branch", "side")
         self.g("tag", "-a", "-m", "t", "v9")
         self.write("dot_a", "a2\n")
-        r = self.helper("commit-push", self.snapshot_git()["fingerprint"], "msg")
+        g = self.snapshot_git()
+        self.assertEqual((g["push"]["remote"], g["push"]["branch"]), ("fork", "main"))
+        r = self.helper("commit-push", g["fingerprint"], "msg")
         self.assertTrue(r["ok"], r)
-        refs = self.g("for-each-ref", "--format=%(refname)", cwd=self.remote).split()
-        self.assertEqual(refs, ["refs/heads/main"])
-        self.assertEqual(self.g("rev-parse", "main", cwd=self.remote), self.g("rev-parse", "HEAD"))
+        self.assertEqual(self.g("for-each-ref", "--format=%(refname)", cwd=fork).split(), ["refs/heads/main"])
+        self.assertEqual(self.g("rev-parse", "main", cwd=fork), self.g("rev-parse", "HEAD"))
+        # the tracking remote got nothing
+        self.assertNotEqual(self.g("rev-parse", "main", cwd=self.remote), self.g("rev-parse", "HEAD"))
+
+    def test_range_is_checked_at_the_push_url(self):
+        # Fetch from origin, push to a separate public repo that lacks a
+        # commit origin already has: that commit must not be published.
+        public = os.path.join(self.tmp.name, "public.git")
+        self.g("init", "-q", "--bare", "-b", "main", public, cwd=self.tmp.name)
+        self.g("push", "-q", public, "main")
+        self.write("dot_a", "private\n")
+        self.g("commit", "-qam", "private commit")
+        self.g("push", "-q", "origin", "main")
+        self.g("fetch", "-q", "origin")
+        self.g("config", "remote.origin.pushurl", public)
+        self.write("dot_b", "b\n")
+        g = self.snapshot_git()
+        self.assertEqual(g["push"]["ahead"], 0)
+        r = self.helper("commit-push", g["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("not made from this panel", r["message"])
+        self.assertEqual(self.g("log", "--format=%s", "main", cwd=public), "init\n")
+
+    def test_several_push_urls_or_rewrites_are_not_pushed(self):
+        self.g("remote", "set-url", "--add", "--push", "origin", self.remote)
+        self.g("remote", "set-url", "--add", "--push", "origin", os.path.join(self.tmp.name, "x.git"))
+        self.assertIn("several push URLs", self.snapshot_git()["push"]["error"])
+        self.g("config", "--unset-all", "remote.origin.pushurl")
+        self.g("config", "url.%s.pushInsteadOf" % self.tmp.name, self.tmp.name)
+        self.assertIn("rewritten", self.snapshot_git()["push"]["error"])
+
+    def test_sigterm_also_stops_the_running_git_command(self):
+        hook = os.path.join(self.repo, ".git", "hooks", "pre-commit")
+        with open(hook, "w") as f:
+            f.write("#!/bin/sh\nsleep 3\n")
+        os.chmod(hook, 0o755)
+        self.write("dot_a", "a2\n")
+        g = self.snapshot_git()
+        env = dict(os.environ, HOME=self.home, CHEZMOI_PANEL_BIN=self.stub, STUB_DIR=self.stub_dir,
+                   STUB_LOG=self.log, XDG_STATE_HOME=os.path.join(self.home, ".local", "state"),
+                   STUB_REAL_GIT=self.repo, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        p = subprocess.Popen(["python3", "-I", HELPER, "commit-push", g["fingerprint"], "msg", self.token],
+                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 10
+        while not glob.glob(os.path.join(self.home, ".local", "state", "x99.pantoufles", "tmp", "index-*")):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        time.sleep(1.5)  # inside git commit / the hook
+        p.terminate()
+        self.assertEqual(p.wait(timeout=10), 128 + signal.SIGTERM)
+        time.sleep(3)
+        self.assertEqual(self.g("log", "--format=%s"), "init\n")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, ".git", "index.lock")))
+
+    def test_push_destination_changed_after_snapshot_refuses(self):
+        fork = os.path.join(self.tmp.name, "fork.git")
+        self.g("init", "-q", "--bare", "-b", "main", fork, cwd=self.tmp.name)
+        self.g("remote", "add", "fork", fork)
+        self.g("push", "-q", "fork", "main")
+        self.write("dot_a", "a2\n")
+        g = self.snapshot_git()
+        self.assertEqual(g["push"]["remote"], "origin")
+        self.g("config", "remote.pushDefault", "fork")
+        r = self.helper("commit-push", g["fingerprint"], "msg")
+        self.assertFalse(r["ok"])
+        self.assertIn("destination changed", r["message"])
+        self.assertEqual(self.g("log", "--format=%s"), "init\n")
 
     def test_held_index_lock_refuses_before_committing(self):
         self.write("dot_a", "a2\n")

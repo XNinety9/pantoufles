@@ -52,6 +52,8 @@
   "repo.scroll": "Scroll to see every file that will be committed.",
   "repo.unpushed": "commits waiting to be pushed",
   "repo.clean": "clean",
+  "repo.pushTo": "Pushes to %1",
+  "repo.noPush": "No push destination (%1) — commits stay local; push from lazygit",
   "repo.messagePlaceholder": "Commit message (optional, c to focus, Enter to commit & push)",
 
   "kind.missing": "missing here",

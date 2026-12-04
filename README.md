@@ -40,11 +40,14 @@ lets you read each diff, and decide file by file — or all at once when you're 
   refuses if any of them changed since, keeps whatever you staged yourself elsewhere, and never
   commits submodule or nested-repository changes. The commit is checked before anything else
   happens: if a commit hook changed it, it isn't pushed and your index is left as it was; staging
-  you changed while it was committing is kept too. It only pushes commits made and checked from
-  the panel, and pushes exactly that commit to the branch's upstream
-  (`git push <remote> <commit>:<upstream branch>`, no tags, whatever the push settings say);
-  anything else waiting to be pushed goes through lazygit (including panel commits that a later
-  pull rebased, since they get new hashes). A pull that conflicts is undone
+  you changed while it was committing is kept too. The panel shows where the push goes, resolved
+  the way git does (`branch.<name>.pushRemote`, `remote.pushDefault`, `push.default`), and the
+  action is bound to it: if the destination or its URL changed after it was shown, nothing is
+  committed or pushed. It only pushes commits made and checked from the panel, counted against
+  that destination, and pushes exactly that commit there
+  (`git push <remote> <commit>:<branch>`, no tags). Anything else waiting to be pushed, or a
+  destination the panel can't check (a URL, an unfetched branch), goes through lazygit
+  (including panel commits that a later pull rebased, since they get new hashes). A pull that conflicts is undone
   and its cause shown; if only your uncommitted changes conflict with it, they stay in the
   stash and the panel says so. While the repo is mid-rebase or mid-merge, the panel changes
   nothing.

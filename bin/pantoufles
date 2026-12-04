@@ -12,7 +12,8 @@ never builds a shell command. Paths coming from the panel are checked against
   pantoufles apply-all                 chezmoi apply --force
   pantoufles readd-all                 chezmoi re-add
   pantoufles pull                      git pull --rebase --autostash in the source
-  pantoufles commit-push [message]     git add -A, commit, push the source
+  pantoufles commit-push FP [message] [push-token]
+                                      commit the shown changes, push to the shown destination
   pantoufles term merge|edit <target>  interactive chezmoi merge/edit (in a terminal)
   pantoufles open-backups              create the private backup tree and open it
 
@@ -117,41 +118,49 @@ def capture(args, timeout=60, limit=STDOUT_LIMIT, err_limit=STDERR_LIMIT, extra_
         return 127, "", "%s: command not found" % args[0], False
     except OSError as e:
         return 126, "", "%s: %s" % (args[0], e.strerror or e), False
-    out_fd, err_fd = p.stdout.fileno(), p.stderr.fileno()
-    caps = {out_fd: limit, err_fd: err_limit}
-    bufs = {out_fd: bytearray(), err_fd: bytearray()}
-    truncated = timed_out = False
-    deadline = time.monotonic() + timeout
-    with selectors.DefaultSelector() as sel:
-        sel.register(p.stdout, selectors.EVENT_READ)
-        sel.register(p.stderr, selectors.EVENT_READ)
-        while sel.get_map() and not truncated:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            for key, _ in sel.select(remaining):
-                fd = key.fileobj.fileno()
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    sel.unregister(key.fileobj)
-                    continue
-                room = caps[fd] - len(bufs[fd])
-                if room > 0:
-                    bufs[fd] += chunk[:room]
-                if len(chunk) > room and fd == out_fd:
-                    truncated = True
+    # Any way out of here other than a normal return (SIGTERM turned into
+    # SystemExit, Ctrl-C, an error) kills the child's group too: it runs in
+    # its own session, so nothing else would stop it.
+    try:
+        out_fd, err_fd = p.stdout.fileno(), p.stderr.fileno()
+        caps = {out_fd: limit, err_fd: err_limit}
+        bufs = {out_fd: bytearray(), err_fd: bytearray()}
+        truncated = timed_out = False
+        deadline = time.monotonic() + timeout
+        with selectors.DefaultSelector() as sel:
+            sel.register(p.stdout, selectors.EVENT_READ)
+            sel.register(p.stderr, selectors.EVENT_READ)
+            while sel.get_map() and not truncated:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
                     break
-    p.stdout.close()
-    p.stderr.close()
-    code = None
-    if not (truncated or timed_out):
-        try:
-            code = p.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            # Pipes closed but the process lives on (daemonized child,
-            # stuck credential helper…).
-            timed_out = True
+                for key, _ in sel.select(remaining):
+                    fd = key.fileobj.fileno()
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        sel.unregister(key.fileobj)
+                        continue
+                    room = caps[fd] - len(bufs[fd])
+                    if room > 0:
+                        bufs[fd] += chunk[:room]
+                    if len(chunk) > room and fd == out_fd:
+                        truncated = True
+                        break
+        p.stdout.close()
+        p.stderr.close()
+        code = None
+        if not (truncated or timed_out):
+            try:
+                code = p.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                # Pipes closed but the process lives on (daemonized child,
+                # stuck credential helper…).
+                timed_out = True
+    except BaseException:
+        if p.poll() is None:
+            kill_group(p)
+        raise
     if code is None:
         kill_group(p)
         code = p.returncode
@@ -540,6 +549,7 @@ def snapshot(max_lines):
         gitinfo = {"available": False, "error": short_error(str(e))}
     if gcode == 0:
         gitinfo["operation"] = repo_operation()
+        gitinfo["push"] = push_info()
 
     return {
         "ok": True,
@@ -1177,7 +1187,8 @@ def action(argv):
         return False, message
 
     if verb == "commit-push":
-        return commit_push(argv[1] if len(argv) > 1 else "", argv[2] if len(argv) > 2 else "")
+        return commit_push(argv[1] if len(argv) > 1 else "", argv[2] if len(argv) > 2 else "",
+                           argv[3] if len(argv) > 3 else "")
 
     raise RuntimeError("unknown action %s" % verb)
 
@@ -1284,7 +1295,7 @@ def terminal(verb, path):
         return 1
 
 
-def commit_push(expected, message_arg):
+def commit_push(expected, message_arg, push_token=""):
     """Commit exactly the content the panel showed, then push.
 
     `expected` is the snapshot's content fingerprint. The commit is built in
@@ -1295,6 +1306,11 @@ def commit_push(expected, message_arg):
     gitdir = git_dir()
     if os.path.lexists(os.path.join(gitdir, "index.lock")):
         raise RuntimeError("another git process holds the index (index.lock) — try again")
+    # The destination the panel showed must still be the one git would use,
+    # before anything is committed.
+    target, reason = push_target()
+    if push_token and (target is None or target["token"] != push_token):
+        raise RuntimeError("the push destination changed since the panel showed it — check it and try again")
     status, entries, fp = repo_fingerprint()
     committed = False
     note = ""
@@ -1351,71 +1367,148 @@ def commit_push(expected, message_arg):
                 code, done, _ = git("diff-tree", "-r", "--root", "--no-commit-id", "--name-only", "-z", made,
                                     timeout=60)
                 paths = [p for p in done.split("\0") if p]
-                left = sync_index(gitdir, base, paths) if code == 0 else len(paths)
+                left = sync_index(gitdir, base, paths, made) if code == 0 else len(paths)
                 if left:
                     note = ("committed; %d committed file(s) left as they were in the index "
                             "(staged meanwhile, or the index was busy) — check them in lazygit" % left)
         finally:
             drop_index(index)
-    target = push_target()
-    if target is None:
-        code, gout, _ = git("status", "--porcelain=v2", "-z", "--branch", "--untracked-files=no",
-                            extra_env={"GIT_OPTIONAL_LOCKS": "0"})
-        if code == 0 and parse_git(gout)["upstream"] or push_configured():
-            return False, ("%s; the upstream isn't a branch of a named remote — push from lazygit"
-                           % ("committed" if committed else "nothing pushed"))
-        return committed, note or ("committed; no upstream to push to" if committed else "nothing to commit")
-    remote, dest, upstream = target
+    done_text = "committed" if committed else "nothing pushed"
+    if not push_token:
+        if target is None and not reason:
+            return committed, note or ("committed; no remote to push to" if committed else "nothing to commit")
+        return False, "%s; %s — push from lazygit" % (done_text, reason or "no push destination shown")
+    target, reason = push_target()
+    if target is None or target["token"] != push_token:
+        return False, "%s; the push destination changed — push from lazygit" % done_text
     code, head, _ = git("rev-parse", "--verify", "-q", "HEAD^{commit}", timeout=20)
     head = head.strip()
     if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", head):
         return False, "can't read HEAD — push from lazygit"
-    # Only push commits this panel made and checked: anything else ahead
-    # (made elsewhere, or changed by a hook) was never shown here.
-    code, ahead, _ = git("rev-list", "%s..%s" % (upstream, head), timeout=30)
+    # Only push commits this panel made and checked, counted against the
+    # branch as it is right now at the very URL the push goes to (not the
+    # remote-tracking ref, which comes from the fetch URL).
+    url = target["url"]
+    tip, err = remote_tip(url, target["dest"])
+    if err:
+        return False, "%s; can't reach the push destination: %s" % (done_text, err)
+    if not tip:
+        return False, "%s; %s doesn't exist at the push URL yet — push from lazygit" % (done_text, target["branch"])
+    code, _, _ = git("cat-file", "-e", tip + "^{commit}", timeout=20)
+    if code != 0:
+        return False, "%s; the destination has commits this machine doesn't — pull first" % done_text
+    code, _, _ = git("merge-base", "--is-ancestor", tip, head, timeout=30)
+    if code != 0:
+        return False, "%s; the destination has commits this branch doesn't — pull first" % done_text
+    code, ahead, _ = git("rev-list", "%s..%s" % (tip, head), timeout=30)
     if code == 0 and not ahead.split():
         return True, note or ("committed" if committed else "nothing to push")
     known = set(known_commits())
     unknown = [c for c in ahead.split() if c not in known] if code == 0 else ["?"]
     if unknown:
         return False, ("%s; %d local commit(s) not made from this panel — push them from lazygit"
-                       % ("committed" if committed else "nothing pushed", len(unknown)))
-    # Push exactly the verified commit to the upstream branch, whatever
-    # push.default, remote.*.push, pushRemote or followTags say.
-    code, out, err = git("push", "--no-follow-tags", "--recurse-submodules=no", "--", remote,
-                         "%s:%s" % (head, dest), timeout=120)
+                       % (done_text, len(unknown)))
+    # Exactly the verified commit, to the destination shown, whatever
+    # push.default, remote.*.push or followTags say.
+    # To the URL just checked (not the remote name, whose URL git would
+    # resolve again), with --force-with-lease so the branch must still be
+    # at the checked tip.
+    code, out, err = git("push", "--no-follow-tags", "--recurse-submodules=no",
+                         "--force-with-lease=%s:%s" % (target["dest"], tip), "--", url,
+                         "%s:%s" % (head, target["dest"]), timeout=120)
     return code == 0, note if code == 0 else git_error(err, out)
 
 
-def push_configured():
-    """True when the current branch names an upstream at all."""
-    code, ref, _ = git("symbolic-ref", "-q", "HEAD", timeout=20)
-    ref = ref.strip()
-    if code != 0 or not ref.startswith("refs/heads/"):
-        return False
-    code, remote, _ = git("config", "--get", "branch.%s.remote" % ref[len("refs/heads/"):], timeout=20)
-    return code == 0 and bool(remote.strip())
+def git_out(*args, timeout=20):
+    code, out, _ = git(*args, timeout=timeout)
+    return out.strip() if code == 0 else ""
+
+
+def strip_userinfo(url):
+    return re.sub(r"^([a-z][a-z0-9+.-]*://)[^/@]*@", r"\1", url, flags=re.I)
 
 
 def push_target():
-    """(remote, destination ref, upstream commit) for the current branch, or
-    None when it has no upstream branch on a named remote."""
-    code, ref, _ = git("symbolic-ref", "-q", "HEAD", timeout=20)
-    ref = ref.strip()
-    if code != 0 or not ref.startswith("refs/heads/"):
-        return None
+    """Where a push of the current branch goes, resolved the way git does
+    (branch.<b>.pushRemote, remote.pushDefault, branch.<b>.remote, then
+    push.default through @{push}).
+
+    Returns (target, reason): target is a dict with the remote name, its
+    push URLs, the destination ref, the remote-tracking commit last seen
+    there and a token binding all of it; or None and a short reason.
+    """
+    ref = git_out("symbolic-ref", "-q", "HEAD")
+    if not ref.startswith("refs/heads/"):
+        return None, "not on a branch"
     branch = ref[len("refs/heads/"):]
-    code, remote, _ = git("config", "--get", "branch.%s.remote" % branch, timeout=20)
-    code2, dest, _ = git("config", "--get", "branch.%s.merge" % branch, timeout=20)
-    remote, dest = remote.strip(), dest.strip()
-    if code or code2 or not remote or remote == "." or remote.startswith("-") or \
-            not dest.startswith("refs/heads/") or not valid_target(dest):
-        return None
-    code, up, _ = git("rev-parse", "--verify", "-q", "@{upstream}^{commit}", timeout=20)
-    up = up.strip()
-    if code != 0 or not re.fullmatch(r"[0-9a-f]{40,64}", up):
-        return None
-    return remote, dest, up
+    remote = (git_out("config", "--get", "branch.%s.pushRemote" % branch)
+              or git_out("config", "--get", "remote.pushDefault")
+              or git_out("config", "--get", "branch.%s.remote" % branch))
+    if not remote:
+        return None, ""
+    if remote == "." or remote.startswith("-") or not valid_target(remote) or \
+            not git_out("config", "--get", "remote.%s.url" % remote):
+        return None, "the push destination isn't a named remote"
+    fetch = git_out("config", "--get-all", "remote.%s.fetch" % remote).split("\n")
+    if not any(f.lstrip("+") == "refs/heads/*:refs/remotes/%s/*" % remote for f in fetch):
+        return None, "the push remote has a custom fetch refspec"
+    tracking = git_out("rev-parse", "--symbolic-full-name", "@{push}")
+    prefix = "refs/remotes/%s/" % remote
+    if not tracking.startswith(prefix):
+        return None, "push.default doesn't name a branch to push to"
+    dest = "refs/heads/" + tracking[len(prefix):]
+    if not valid_target(dest):
+        return None, "unusual destination branch name"
+    seen = git_out("rev-parse", "--verify", "-q", tracking + "^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40,64}", seen):
+        return None, "the destination branch hasn't been fetched yet"
+    urls = [u for u in git_out("remote", "get-url", "--push", "--all", remote).split("\n") if u]
+    if not urls:
+        return None, "the push remote has no URL"
+    if len(urls) > 1:
+        return None, "the push remote has several push URLs"
+    if urls[0].startswith("-") or rewritten(urls[0]):
+        return None, "the push URL is rewritten by url.*.insteadOf"
+    token = hashlib.sha256("\0".join([remote, dest] + urls).encode("utf-8", "surrogateescape")).hexdigest()[:32]
+    return {"remote": remote, "branch": dest[len("refs/heads/"):], "dest": dest, "seen": seen,
+            "url": urls[0], "shown": strip_userinfo(urls[0]), "token": token}, ""
+
+
+def rewritten(url):
+    """True if a url.<base>.insteadOf / pushInsteadOf rule would rewrite
+    `url` when given to git directly (fetch and push could then differ)."""
+    code, out, _ = git("config", "--get-regexp", r"^url\..*\.(push)?insteadof$", timeout=20)
+    for line in out.splitlines() if code == 0 else ():
+        _, _, prefix = line.partition(" ")
+        if prefix and url.startswith(prefix):
+            return True
+    return False
+
+
+def remote_tip(url, dest):
+    """(commit or "", error) of `dest` at `url`, asked over the network."""
+    code, out, err = git("ls-remote", "--refs", "--", url, dest, timeout=60)
+    if code != 0:
+        return "", git_error(err, out)
+    for line in out.splitlines():
+        sha, _, name = line.partition("\t")
+        if name == dest and re.fullmatch(r"[0-9a-f]{40,64}", sha):
+            return sha, ""
+    return "", ""
+
+
+def push_info():
+    """What the panel shows (and later sends back) about the push destination."""
+    try:
+        target, reason = push_target()
+    except (RuntimeError, OSError) as err:
+        return {"error": short_error(str(err))}
+    if target is None:
+        return {"error": reason}
+    code, n, _ = git("rev-list", "--count", "%s..HEAD" % target["seen"], timeout=30)
+    return {"remote": target["remote"], "branch": target["branch"], "url": clip(target["shown"], 200),
+            "token": target["token"],
+            "ahead": int(n.strip()) if code == 0 and n.strip().isdigit() else 0}
 
 
 COMMITS_FILE = "commits"
@@ -1489,9 +1582,9 @@ def index_entries(extra_env):
     return entries
 
 
-def sync_index(gitdir, base, paths):
+def sync_index(gitdir, base, paths, commit):
     """After a verified commit from a private index, set the real index
-    entries of the committed paths to HEAD — only those the user hasn't
+    entries of the committed paths to `commit` — only those the user hasn't
     changed since the commit started (compared with `base`, the copy taken
     then). Holds git's own index.lock throughout, so no other git command
     writes the index in between, and replaces the index atomically.
@@ -1507,16 +1600,19 @@ def sync_index(gitdir, base, paths):
         mode = os.lstat(real).st_mode & 0o777
     except FileNotFoundError:
         mode = 0o644
-    try:
-        lfd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except OSError:
-        return len(paths)  # another git command is using the index
-    done = False
+    # Everything that can fail before the lock is taken happens first; from
+    # the moment the lock exists, every path runs the cleanup below.
     dfd = private_tree(PLUGIN_ID, "tmp")
     name = "new-%d-%s" % (os.getpid(), os.urandom(6).hex())
     new = os.path.join(STATE_DIR, "tmp", name)
     spec = None
+    lfd = None
+    done = False
     try:
+        try:
+            lfd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except OSError:
+            return len(paths)  # another git command is using the index
         now = index_entries({"GIT_OPTIONAL_LOCKS": "0"})
         if now is None:
             return len(paths)
@@ -1526,7 +1622,7 @@ def sync_index(gitdir, base, paths):
         copy_private(real, dfd, name)
         spec = write_pathspec(dfd, same)
         code, _, _ = git("reset", "-q", "--pathspec-from-file=" + os.path.join(STATE_DIR, "tmp", spec),
-                         "--pathspec-file-nul", "HEAD", timeout=60, extra_env=index_env(new))
+                         "--pathspec-file-nul", commit, timeout=60, extra_env=index_env(new))
         if code != 0:
             return len(paths)
         sfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
@@ -1546,12 +1642,13 @@ def sync_index(gitdir, base, paths):
         done = True
         return len(paths) - len(same)
     finally:
-        os.close(lfd)
-        if not done:
-            try:
-                os.unlink(lock)
-            except FileNotFoundError:
-                pass
+        if lfd is not None:
+            os.close(lfd)
+            if not done:
+                try:
+                    os.unlink(lock)
+                except FileNotFoundError:
+                    pass
         for n in (name, name + ".lock", spec):
             if n:
                 try:

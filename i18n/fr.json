@@ -52,6 +52,8 @@
   "repo.scroll": "Fais défiler pour voir chaque fichier qui sera commité.",
   "repo.unpushed": "des commits attendent d'être poussés",
   "repo.clean": "propre",
+  "repo.pushTo": "Pousse vers %1",
+  "repo.noPush": "Pas de destination de push (%1) — les commits restent locaux ; pousse depuis lazygit",
   "repo.messagePlaceholder": "Message de commit (optionnel, c pour écrire, Entrée pour commit & push)",
 
   "kind.missing": "absent ici",

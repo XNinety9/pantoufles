@@ -39,6 +39,11 @@ Item {
   }).length
   readonly property int ahead: git ? Number(git.ahead || 0) : 0
   readonly property int behind: git ? Number(git.behind || 0) : 0
+  // Where Commit & push sends commits, as git resolves it (pushRemote,
+  // pushDefault, push.default); the token binds the action to it.
+  readonly property var push: git && git.push ? git.push : ({})
+  readonly property bool canPush: String(push.token || "") !== ""
+  readonly property int pushAhead: Number(push.ahead || 0)
 
   readonly property int refreshIntervalSec: intSetting("refreshIntervalSec", 120, 15, 3600)
   readonly property int maxDiffLines: intSetting("maxDiffLines", 400, 20, 5000)
@@ -78,13 +83,14 @@ Item {
   }
 
   // verb: apply | readd | forget | apply-all | readd-all | pull | commit-push
-  function run(verb, target, extra) {
+  function run(verb, target, extra, extra2) {
     if (actionProcess.running) return false
     runningAction = verb
     runningTarget = target || ""
     var cmd = ["python3", "-I", helper, verb]
     if (target !== undefined && target !== null) cmd.push(String(target))
     if (extra !== undefined && extra !== null) cmd.push(String(extra))
+    if (extra2 !== undefined && extra2 !== null) cmd.push(String(extra2))
     actionProcess.command = cmd
     actionProcess.running = true
     return true

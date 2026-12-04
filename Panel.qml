@@ -172,9 +172,11 @@ Panel {
 
   function commitPush() {
     if (cz.busy) return
-    // The fingerprint of the change list on screen: the helper commits
-    // only that exact set.
-    cz.run("commit-push", cz.git ? String(cz.git.fingerprint || "") : "", commitMessage.trim())
+    // The fingerprint of the change list on screen and the token of the
+    // push destination on screen: the helper commits only that exact set
+    // and pushes only there.
+    cz.run("commit-push", cz.git ? String(cz.git.fingerprint || "") : "", commitMessage.trim(),
+           String(cz.push.token || ""))
   }
 
   Connections {
@@ -579,6 +581,21 @@ Panel {
                 }
               }
 
+              // The push destination, exactly as Commit & push will use it.
+              Text {
+                width: parent.width
+                textFormat: Text.PlainText
+                text: cz.canPush
+                  ? strings.t("repo.pushTo").arg(String(cz.push.remote) + "/" + String(cz.push.branch)
+                      + " (" + String(cz.push.url || "") + ")")
+                  : (String(cz.push.error || "") !== "" ? strings.t("repo.noPush").arg(String(cz.push.error)) : "")
+                visible: text !== ""
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                elide: Text.ElideMiddle
+              }
+
               // Uncommitted source files, compact.
               Column {
                 visible: cz.gitDirty > 0
@@ -666,7 +683,7 @@ Panel {
                   bordered: true
                   foreground: root.foreground
                   fontFamily: root.fontFamily
-                  enabled: !cz.busy && (cz.gitDirty > 0 || cz.ahead > 0)
+                  enabled: !cz.busy && (cz.gitDirty > 0 || (cz.canPush && cz.pushAhead > 0))
                   onClicked: root.commitPush()
                 }
               }

@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Backend for the x99.pantoufles Omarchy shell plugin.
+
+Every chezmoi/git call the panel makes goes through this script, so the QML
+never builds a shell command. Paths coming from the panel are checked against
+`chezmoi status` before anything touches them.
+
+  pantoufles snapshot [maxDiffLines]   JSON state for the panel
+  pantoufles apply <target>            chezmoi -> this machine (one file)
+  pantoufles readd <target>            this machine -> chezmoi (one file)
+  pantoufles forget <target>           stop managing a file chezmoi lacks here
+  pantoufles apply-all                 chezmoi apply --force
+  pantoufles readd-all                 chezmoi re-add
+  pantoufles pull                      git pull --rebase --autostash in the source
+  pantoufles commit-push [message]     git add -A, commit, push the source
+
+Actions print one JSON line: {"ok": bool, "message": str}.
+"""
+
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+    "x99.pantoufles",
+)
+BACKUP_DIR = os.path.join(STATE_DIR, "backups")
+BACKUP_KEEP = 20
+
+MAX_FILES = 300
+MAX_LINE_CHARS = 400
+DEFAULT_MAX_DIFF_LINES = 400
+
+CHEZMOI = os.environ.get("CHEZMOI_PANEL_BIN", "chezmoi")
+
+
+def env():
+    e = dict(os.environ)
+    e["GIT_TERMINAL_PROMPT"] = "0"
+    e.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=10")
+    e["PAGER"] = "cat"
+    e["GIT_PAGER"] = "cat"
+    e["NO_COLOR"] = "1"
+    return e
+
+
+def run(args, timeout=60):
+    try:
+        p = subprocess.run(
+            args,
+            cwd=HOME,
+            env=env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", "%s: command not found" % args[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "%s timed out after %ss" % (" ".join(args[:3]), timeout)
+
+
+def cz(*args, timeout=60):
+    return run([CHEZMOI, "--no-tty", "--color=false", "--no-pager"] + list(args), timeout=timeout)
+
+
+def git(*args, timeout=60):
+    return run([CHEZMOI, "--no-tty", "git", "--"] + list(args), timeout=timeout)
+
+
+def clip(text, n=MAX_LINE_CHARS):
+    text = text.replace("\t", "    ").replace("\r", "")
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def short_error(*texts):
+    for t in texts:
+        t = (t or "").strip()
+        if t:
+            lines = [l for l in t.splitlines() if l.strip()]
+            return clip(lines[-1] if len(lines) > 3 else " ".join(lines), 300)
+    return ""
+
+
+# ---------------------------------------------------------------- parsing
+
+
+def parse_status(text):
+    """`chezmoi status` lines: two status columns, a space, the target path."""
+    entries = []
+    for line in text.splitlines():
+        if len(line) < 4 or line[2] != " ":
+            continue
+        path = line[3:]
+        if not valid_target(path):
+            continue
+        entries.append({"path": path, "local": line[0], "apply": line[1]})
+    return entries
+
+
+def kind_for(apply_code, local_code):
+    return {
+        "M": "modified",
+        "A": "missing",
+        "D": "removed",
+        "R": "script",
+    }.get(apply_code, "drift" if local_code != " " else "modified")
+
+
+def split_diff(text):
+    """Split a git-style multi-file diff into {path: [lines]}."""
+    out = {}
+    current = None
+    for line in text.splitlines():
+        if line.startswith("diff --git "):
+            rest = line[len("diff --git "):]
+            # "a/<p> b/<p>" with identical paths on both sides.
+            half = len(rest) // 2
+            path = rest[2:half] if rest[half] == " " else rest.split(" b/", 1)[0][2:]
+            current = path
+            out.setdefault(current, [])
+            continue
+        if current is not None:
+            out[current].append(line)
+    return out
+
+
+def shape_diff(lines, max_lines):
+    """Turn raw diff lines into typed, bounded rows for the panel.
+
+    The diff is generated with --reverse, so '-' is the chezmoi version and
+    '+' is what is on this machine now.
+    """
+    rows = []
+    added = removed = 0
+    binary = False
+    in_body = False
+    for line in lines:
+        if line.startswith("@@"):
+            in_body = True
+            rows.append({"t": "h", "s": clip(line)})
+            continue
+        if not in_body:
+            if line.startswith("Binary files") or line.startswith("GIT binary patch"):
+                binary = True
+            continue
+        if line.startswith("+"):
+            added += 1
+            rows.append({"t": "a", "s": clip(line[1:])})
+        elif line.startswith("-"):
+            removed += 1
+            rows.append({"t": "d", "s": clip(line[1:])})
+        elif line.startswith("\\"):
+            rows.append({"t": "m", "s": clip(line[1:].strip())})
+        else:
+            rows.append({"t": "c", "s": clip(line[1:] if line.startswith(" ") else line)})
+    truncated = len(rows) > max_lines
+    return {
+        "diff": rows[:max_lines],
+        "added": added,
+        "removed": removed,
+        "truncated": truncated,
+        "hiddenLines": max(0, len(rows) - max_lines),
+        "binary": binary,
+    }
+
+
+def parse_git(text):
+    info = {"branch": "", "upstream": "", "ahead": 0, "behind": 0, "dirty": [], "available": True}
+    for line in text.splitlines():
+        if line.startswith("# branch.head "):
+            info["branch"] = line.split(" ", 2)[2]
+        elif line.startswith("# branch.upstream "):
+            info["upstream"] = line.split(" ", 2)[2]
+        elif line.startswith("# branch.ab "):
+            for part in line.split()[2:]:
+                try:
+                    if part.startswith("+"):
+                        info["ahead"] = int(part[1:])
+                    elif part.startswith("-"):
+                        info["behind"] = int(part[1:])
+                except ValueError:
+                    pass
+        elif line.startswith("1 ") or line.startswith("2 "):
+            parts = line.split(" ")
+            xy = parts[1]
+            path = line.split(" ", 8)[8] if line.startswith("1 ") else line.split(" ", 9)[9].split("\t")[0]
+            info["dirty"].append({"code": xy.replace(".", " ").strip() or "M", "path": clip(path, 200)})
+        elif line.startswith("? "):
+            info["dirty"].append({"code": "??", "path": clip(line[2:], 200)})
+        elif line.startswith("u "):
+            info["dirty"].append({"code": "UU", "path": clip(line.split(" ", 10)[-1], 200)})
+    info["dirty"] = info["dirty"][:MAX_FILES]
+    return info
+
+
+def valid_target(path):
+    if not path or path.startswith("/") or "\x00" in path or "\n" in path:
+        return False
+    return ".." not in path.split("/")
+
+
+# ---------------------------------------------------------------- snapshot
+
+
+def snapshot(max_lines):
+    if shutil.which(CHEZMOI) is None and not os.path.isfile(CHEZMOI):
+        return {"ok": True, "installed": False, "files": [], "git": None}
+
+    code, out, err = cz("source-path", timeout=20)
+    source_dir = out.strip() if code == 0 else ""
+
+    code, out, err = cz("status", timeout=60)
+    if code != 0:
+        return {"ok": False, "installed": True, "error": short_error(err, out) or "chezmoi status failed"}
+    entries = parse_status(out)
+
+    files = []
+    if entries:
+        _, tout, _ = cz("managed", "--include=templates", timeout=30)
+        _, eout, _ = cz("managed", "--include=encrypted", timeout=30)
+        templates = set(tout.splitlines())
+        encrypted = set(eout.splitlines())
+        dcode, dout, derr = cz("diff", "--reverse", timeout=90)
+        diffs = split_diff(dout) if dcode == 0 else {}
+        for e in entries[:MAX_FILES]:
+            shaped = shape_diff(diffs.get(e["path"], []), max_lines)
+            files.append({
+                "path": e["path"],
+                "status": e["local"] + e["apply"],
+                "kind": kind_for(e["apply"], e["local"]),
+                "template": e["path"] in templates,
+                "encrypted": e["path"] in encrypted,
+                **shaped,
+            })
+
+    gcode, gout, gerr = git("status", "--porcelain=v2", "--branch", timeout=30)
+    gitinfo = parse_git(gout) if gcode == 0 else {"available": False, "error": short_error(gerr)}
+
+    return {
+        "ok": True,
+        "installed": True,
+        "sourceDir": source_dir,
+        "backupDir": BACKUP_DIR,
+        "files": files,
+        "moreFiles": max(0, len(entries) - MAX_FILES),
+        "git": gitinfo,
+    }
+
+
+# ---------------------------------------------------------------- actions
+
+
+def current_entries():
+    code, out, err = cz("status", timeout=60)
+    if code != 0:
+        raise RuntimeError(short_error(err, out) or "chezmoi status failed")
+    return {e["path"]: e for e in parse_status(out)}
+
+
+def require_target(path):
+    if not valid_target(path):
+        raise RuntimeError("invalid path")
+    entries = current_entries()
+    if path not in entries:
+        raise RuntimeError("%s is already in sync" % path)
+    return entries[path]
+
+
+def backup(paths):
+    """Copy local files that apply is about to overwrite or delete."""
+    existing = [p for p in paths if os.path.isfile(os.path.join(HOME, p)) or os.path.islink(os.path.join(HOME, p))]
+    if not existing:
+        return ""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest_root = os.path.join(BACKUP_DIR, stamp)
+    for p in existing:
+        dest = os.path.join(dest_root, p)
+        os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+        shutil.copy2(os.path.join(HOME, p), dest, follow_symlinks=False)
+    os.chmod(BACKUP_DIR, 0o700)
+    prune_backups()
+    return dest_root
+
+
+def prune_backups():
+    try:
+        sets = sorted(d for d in os.listdir(BACKUP_DIR) if os.path.isdir(os.path.join(BACKUP_DIR, d)))
+    except FileNotFoundError:
+        return
+    for old in sets[:-BACKUP_KEEP]:
+        shutil.rmtree(os.path.join(BACKUP_DIR, old), ignore_errors=True)
+
+
+def action(argv):
+    verb = argv[0]
+    arg = argv[1] if len(argv) > 1 else ""
+
+    if verb == "apply":
+        e = require_target(arg)
+        if e["apply"] == "R":
+            raise RuntimeError("scripts only run with Apply all")
+        backup([arg])
+        code, out, err = cz("apply", "--force", "--", os.path.join(HOME, arg), timeout=120)
+        return code == 0, short_error(err, out)
+
+    if verb == "readd":
+        e = require_target(arg)
+        if e["apply"] in ("A", "R"):
+            raise RuntimeError("nothing on this machine to save")
+        code, out, err = cz("re-add", "--", os.path.join(HOME, arg), timeout=120)
+        if code == 0:
+            # re-add silently skips templates; say so instead of claiming success.
+            if arg in {e["path"] for e in parse_status(cz("status")[1])}:
+                return False, "chezmoi left this file unchanged (template?) — use Merge"
+        return code == 0, short_error(err, out)
+
+    if verb == "forget":
+        e = require_target(arg)
+        code, out, err = cz("forget", "--force", "--", os.path.join(HOME, arg), timeout=60)
+        return code == 0, short_error(err, out)
+
+    if verb == "apply-all":
+        entries = current_entries()
+        backup([p for p, e in entries.items() if e["apply"] in ("M", "D")])
+        code, out, err = cz("apply", "--force", timeout=600)
+        return code == 0, short_error(err, out)
+
+    if verb == "readd-all":
+        code, out, err = cz("re-add", timeout=300)
+        return code == 0, short_error(err, out)
+
+    if verb == "pull":
+        code, out, err = git("pull", "--rebase", "--autostash", timeout=120)
+        return code == 0, short_error(err, out)
+
+    if verb == "commit-push":
+        code, out, err = git("add", "-A")
+        if code != 0:
+            return False, short_error(err, out)
+        code, staged, _ = git("diff", "--cached", "--name-only")
+        names = [n for n in staged.splitlines() if n]
+        committed = False
+        if names:
+            message = arg.strip() or default_message(names)
+            code, out, err = git("commit", "-m", message, timeout=60)
+            if code != 0:
+                return False, short_error(err, out)
+            committed = True
+        code, gout, _ = git("status", "--porcelain=v2", "--branch")
+        info = parse_git(gout)
+        if not info["upstream"]:
+            return committed, "committed; no upstream to push to" if committed else "nothing to commit"
+        if info["ahead"] == 0:
+            return True, "committed" if committed else "nothing to push"
+        code, out, err = git("push", timeout=120)
+        return code == 0, short_error(err, out)
+
+    raise RuntimeError("unknown action %s" % verb)
+
+
+def default_message(names):
+    host = os.uname().nodename
+    shown = ", ".join(os.path.basename(n) for n in names[:3])
+    more = " +%d" % (len(names) - 3) if len(names) > 3 else ""
+    return "Update %s%s (from %s)" % (shown, more, host)
+
+
+def main(argv):
+    if not argv:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    if argv[0] == "snapshot":
+        try:
+            n = int(argv[1]) if len(argv) > 1 else DEFAULT_MAX_DIFF_LINES
+        except ValueError:
+            n = DEFAULT_MAX_DIFF_LINES
+        print(json.dumps(snapshot(max(20, min(n, 5000)))))
+        return 0
+    try:
+        ok, message = action(argv)
+    except RuntimeError as e:
+        ok, message = False, str(e)
+    except OSError as e:
+        ok, message = False, "%s" % e
+    print(json.dumps({"ok": ok, "message": message}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

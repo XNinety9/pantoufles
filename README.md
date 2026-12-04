@@ -1,0 +1,108 @@
+# Pantoufles
+
+*Slip into your dotfiles.* Pantoufles is an [Omarchy](https://omarchy.org) bar widget for
+[chezmoi](https://www.chezmoi.io): it shows how many managed files differ from chezmoi,
+lets you read each diff, and decide file by file — or all at once when you're sure.
+
+![Pantoufles panel](preview.png)
+
+## Features
+
+- **Bar badge** with the number of files that differ from chezmoi (dimmed when everything is in sync).
+- **Colored diff per file**, following your theme: `−` is chezmoi's version, `+` is this machine's.
+- **Decide file by file**: the file under the cursor opens its diff; the resolved file leaves the
+  list and the next one opens, so a review is just `j`, `s`, `a`…
+  - **Keep mine** — copy this machine's version into chezmoi (`chezmoi re-add`)
+  - **Take chezmoi's** — overwrite the local file (`chezmoi apply --force`)
+  - **Merge…** — three-way merge in a terminal (`chezmoi merge`)
+  - **Edit source…** — open the source file (`chezmoi edit`)
+  - **Create it here / Forget** for files chezmoi has but this machine lacks
+- **Bulk actions**: **Keep all mine** (`chezmoi re-add`) and **Apply all** (`chezmoi apply --force`),
+  each behind a confirmation.
+- **Backups**: every apply first copies the local file to
+  `~/.local/state/x99.pantoufles/backups/<timestamp>/` (last 20 sets kept).
+- **Dotfiles repo**: branch, ahead/behind, uncommitted files, **Pull**
+  (`git pull --rebase --autostash`) and **Commit & push** with an optional message
+  (an automatic one otherwise), plus one-click lazygit.
+- Templates (`.tmpl`) and age-encrypted files are labeled. Templates can't be re-added
+  automatically, so they get Merge and Edit source instead of Keep mine.
+- English and French.
+
+## Dependencies
+
+- Omarchy 4.5 or newer
+- [`chezmoi`](https://www.chezmoi.io) on `PATH`, already initialized (`chezmoi init`)
+- `python3` (standard library only)
+- `git`, for the repo section
+- Optional: `lazygit` (repo button, middle-click on the bar icon)
+
+## Install
+
+```bash
+omarchy plugin add https://github.com/XNinety9/pantoufles.git
+omarchy plugin enable x99.pantoufles
+```
+
+The widget lands in the right section of the bar. Move it with
+`omarchy bar move x99.pantoufles --section <left|centerBegin|centerEnd|right>`.
+
+## Usage
+
+Click the house icon to open the panel. Right-click refreshes, middle-click opens the
+source repo in lazygit.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move between files (the selected file's diff opens) |
+| `Enter` / `Space` | Open or close the diff |
+| `s` | Keep mine (`chezmoi re-add`) |
+| `a` | Take chezmoi's (`chezmoi apply --force`) |
+| `m` | Merge in a terminal |
+| `e` | Edit the source file |
+| `f` | Forget a file missing on this machine |
+| `S` / `A` | Keep all mine / Apply all |
+| `p` | Pull the dotfiles repo |
+| `c` | Write a commit message (`Enter` commits and pushes) |
+| `L` | Open lazygit |
+| `b` | Open the backups folder |
+| `r` | Refresh |
+
+Settings (Setup › Plugins, or `omarchy bar set x99.pantoufles <key> <value>`):
+
+| Key | Default | |
+| --- | --- | --- |
+| `refreshIntervalSec` | `120` | Background `chezmoi status` interval; the panel also refreshes when it opens |
+| `showCount` | `true` | Number next to the bar icon |
+| `maxDiffLines` | `400` | Diff lines shown per file |
+| `panelWidth` | `760` | Panel width in px |
+| `panelMaxHeight` | `860` | Panel max height in px |
+
+IPC: `omarchy-shell x99.pantoufles toggle|open|close|refresh|status`.
+
+### How it works
+
+All chezmoi and git calls go through `bin/pantoufles`, a small Python script run with
+`python3 -I`. The QML never builds a shell command, and every path the panel sends is
+checked against the current `chezmoi status` before anything touches it. Pushes run
+non-interactively (`GIT_TERMINAL_PROMPT=0`, `ssh -o BatchMode=yes`); if your key needs a
+passphrase that isn't in an agent, push from lazygit instead.
+
+## Remove
+
+```bash
+omarchy plugin remove x99.pantoufles
+```
+
+Backups, if you want them gone too: `rm -rf ~/.local/state/x99.pantoufles`.
+
+## Development
+
+```bash
+python3 -I -m unittest discover -s tests   # backend + plain-text guard
+node --test tests/                          # Model.js
+omarchy plugin validate .
+```
+
+## License
+
+[WTFPL](LICENSE)

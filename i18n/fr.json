@@ -1,0 +1,85 @@
+{
+  "hero.notInstalled": "chezmoi n'est pas installé",
+  "hero.loading": "Lecture de tes dotfiles…",
+  "hero.clean": "Tout est synchronisé",
+  "hero.drift": { "one": "%1 fichier diffère de chezmoi", "other": "%1 fichiers diffèrent de chezmoi" },
+
+  "action.apply": "Appliquer",
+  "action.readd": "Garder la mienne",
+  "action.forget": "Oublier",
+  "action.apply-all": "Tout appliquer",
+  "action.readd-all": "Tout garder",
+  "action.pull": "Pull",
+  "action.commit-push": "Commit & push",
+  "action.merge": "Fusionner",
+  "action.edit": "Éditer la source",
+
+  "status.running": "%1… %2",
+  "status.failed": "Échec : %1",
+
+  "done.apply": "%1 restauré depuis chezmoi",
+  "done.readd": "%1 enregistré dans chezmoi",
+  "done.forget": "%1 n'est plus suivi",
+  "done.apply-all": "chezmoi appliqué à tous les fichiers",
+  "done.readd-all": "Toutes les modifs locales enregistrées dans chezmoi",
+  "done.pull": "Dépôt des dotfiles mis à jour",
+  "done.commit-push": "Dépôt synchronisé",
+
+  "confirm.applyAll": { "one": "Écraser %1 fichier local avec la version chezmoi ? Une sauvegarde est conservée.", "other": "Écraser %1 fichiers locaux avec la version chezmoi ? Une sauvegarde est conservée." },
+  "confirm.readdAll": { "one": "Copier %1 modif locale dans chezmoi ? Les templates sont ignorés.", "other": "Copier %1 modifs locales dans chezmoi ? Les templates sont ignorés." },
+  "confirm.forget": "Ne plus suivre ce fichier avec chezmoi ? Sa source est retirée du dépôt.",
+
+  "tip.refresh": "Rafraîchir (r)",
+  "tip.backups": "Ouvrir les sauvegardes (b)",
+  "tip.lazygit": "Ouvrir le dépôt source dans lazygit (L)",
+
+  "bulk.readdAll": "Tout garder",
+  "bulk.readdAllTip": "chezmoi re-add — ce PC → chezmoi (S)",
+  "bulk.applyAll": "Tout appliquer",
+  "bulk.applyAllTip": "chezmoi apply — chezmoi → ce PC (A)",
+
+  "empty.title": "Tes dotfiles correspondent à chezmoi",
+  "empty.detail": "Rien à vérifier",
+
+  "section.files": "Fichiers",
+  "section.repo": "Dépôt des dotfiles",
+  "legend.chezmoi": "chezmoi",
+  "legend.local": "ce PC",
+  "files.more": { "one": "…et %1 autre fichier", "other": "…et %1 autres fichiers" },
+
+  "repo.dirty": { "one": "%1 modif non commitée", "other": "%1 modifs non commitées" },
+  "repo.unpushed": "des commits attendent d'être poussés",
+  "repo.clean": "propre",
+  "repo.messagePlaceholder": "Message de commit (optionnel, c pour écrire, Entrée pour commit & push)",
+
+  "kind.missing": "absent ici",
+  "kind.removed": "à supprimer",
+  "kind.script": "script",
+  "kind.drift": "écart",
+
+  "diff.binary": "Fichier binaire — pas de diff texte.",
+  "diff.script": "Un script que chezmoi exécuterait.",
+  "diff.none": "Pas de différence de contenu (droits ou état uniquement).",
+  "diff.hidden": { "one": "%1 ligne de plus non affichée — Fusionner pour tout voir", "other": "%1 lignes de plus non affichées — Fusionner pour tout voir" },
+
+  "hint.script": "Les scripts ne s'exécutent qu'avec « Tout appliquer ».",
+  "hint.missing": "chezmoi a ce fichier mais il n'existe pas ici.",
+  "hint.removed": "chezmoi est configuré pour supprimer ce fichier ici.",
+  "hint.template": "Ce fichier est un template : tes modifs ne peuvent pas être recopiées automatiquement. Utilise Fusionner ou Éditer la source.",
+
+  "file.readd": "Garder la mienne",
+  "file.readdTip": "Copier la version de ce PC dans chezmoi (chezmoi re-add)",
+  "file.apply": "Prendre celle de chezmoi",
+  "file.apply.missing": "Le créer ici",
+  "file.apply.removed": "Le supprimer ici",
+  "file.apply.drift": "Prendre celle de chezmoi",
+  "file.applyTip": "Écraser le fichier local avec la version chezmoi (chezmoi apply). Une sauvegarde est conservée.",
+  "file.merge": "Fusionner…",
+  "file.mergeTip": "Fusion à trois voies dans un terminal (chezmoi merge)",
+  "file.edit": "Éditer la source…",
+  "file.editTip": "Éditer le fichier dans la source chezmoi (chezmoi edit)",
+  "file.forget": "Oublier",
+  "file.forgetTip": "Ne plus suivre ce fichier (chezmoi forget)",
+
+  "footer.keys": "j/k naviguer · ⏎ diff · s garder la mienne · a prendre chezmoi · m fusionner · e éditer · S/A tout · p pull · c commit · r rafraîchir"
+}

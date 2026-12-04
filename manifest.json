@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "id": "x99.pantoufles",
+  "name": "Pantoufles",
+  "version": "0.1.0",
+  "author": "XNinety9",
+  "license": "WTFPL",
+  "description": "Review chezmoi drift from the Omarchy bar: a colored diff per file, keep your local version or take chezmoi's one file at a time or all at once, then commit and push the dotfiles repo.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Pantoufles",
+    "description": "Slip into your dotfiles: see which differ from chezmoi, read each diff, and decide file by file or in bulk.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 120,
+      "showCount": true,
+      "maxDiffLines": 400,
+      "panelWidth": 760,
+      "panelMaxHeight": 860
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 15,
+        "max": 3600,
+        "step": 15,
+        "defaultValue": 120,
+        "description": "How often to run chezmoi status in the background. The panel also refreshes whenever it opens."
+      },
+      {
+        "key": "showCount",
+        "type": "boolean",
+        "label": "Show the number of differing files in the bar",
+        "defaultValue": true
+      },
+      {
+        "key": "maxDiffLines",
+        "type": "integer",
+        "label": "Diff lines shown per file",
+        "min": 20,
+        "max": 5000,
+        "step": 20,
+        "defaultValue": 400,
+        "description": "Longer diffs are cut; Merge opens the whole file."
+      },
+      {
+        "key": "panelWidth",
+        "type": "integer",
+        "label": "Panel width (px)",
+        "min": 420,
+        "max": 1400,
+        "step": 10,
+        "defaultValue": 760
+      },
+      {
+        "key": "panelMaxHeight",
+        "type": "integer",
+        "label": "Panel max height (px)",
+        "min": 300,
+        "max": 1600,
+        "step": 10,
+        "defaultValue": 860
+      }
+    ]
+  }
+}

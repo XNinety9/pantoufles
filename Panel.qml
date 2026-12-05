@@ -236,7 +236,6 @@ Panel {
     bar: root.bar
     text: "󰋜"
     labelText: root.showCount && cz.count > 0 && !root.vertical ? Commons.I18n.formatNumber(cz.count) : ""
-    slotSize: Style.bar.iconSlot * (labelText !== "" ? 1.8 : 1)
     opacity: cz.count > 0 || cz.gitDirty > 0 || cz.ahead > 0 ? 1.0 : 0.55
     tooltipText: ""
     onPressed: function(b) {

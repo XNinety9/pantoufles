@@ -61,7 +61,7 @@ lets you read each diff, and decide file by file — or all at once when you're 
 
 ## Dependencies
 
-- Omarchy 4.5 or newer
+- Omarchy 4.6 or newer
 - [`chezmoi`](https://www.chezmoi.io) on `PATH`, already initialized (`chezmoi init`)
 - `python3` (standard library only)
 - `git`, for the repo section

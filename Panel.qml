@@ -641,7 +641,7 @@ Panel {
                 }
               }
 
-              TextField {
+              SafeTextField {
                 id: commitInput
                 width: parent.width
                 maximumLength: 2000

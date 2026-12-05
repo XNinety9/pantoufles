@@ -1,0 +1,12 @@
+import QtQml
+QtObject {
+  id: p
+  property var command: []
+  property bool running: false
+  property var stdout: null
+  signal exited(int exitCode)
+  onRunningChanged: if (running) Qt.callLater(function() {
+    FakeClip.lastCommand = p.command; FakeClip.runs++
+    p.stdout.text = FakeClip.text; p.running = false; p.exited(0)
+  })
+}

@@ -16,8 +16,12 @@ never builds a shell command. Paths coming from the panel are checked against
                                       commit the shown changes, push to the shown destination
   pantoufles term merge|edit <target>  interactive chezmoi merge/edit (in a terminal)
   pantoufles open-backups              create the private backup tree and open it
+  pantoufles undo <set>                put back what the action behind backup <set> changed
 
-Actions print one JSON line: {"ok": bool, "message": str}.
+Actions print one JSON line: {"ok": bool, "message": str[, "undo": set]}; "undo"
+names the backup set `pantoufles undo` can restore from. While they run,
+they report each stage on stderr as `@progress {"stage": str[, "n": int]}`
+lines, which the panel shows; anything else on stderr is ignored.
 """
 
 import datetime
@@ -65,6 +69,9 @@ FINGERPRINT_MAX_BYTES = 64 << 20  # working-tree bytes read to fingerprint a com
 MIN_FREE_BYTES = 64 << 20       # left free on the backup filesystem
 SOURCE_BACKUP = "chezmoi-source"  # where source files go inside a backup set
 MAX_MESSAGE_CHARS = 2000        # commit message
+UNDO_FILE = "undo.json"         # an action's journal, inside its backup set
+UNDONE_FILE = "undone"          # marks a set whose action was undone
+UNDO_MAX_BYTES = 4 << 20        # a journal larger than this isn't read
 
 # Wall-clock budget per command, on top of each call's own timeout, so a
 # sequence of slow calls can't add up. The panel's watchdog sits above this.
@@ -1018,7 +1025,7 @@ def copy_regular(sdir, name, st, ddir):
         os.close(sfd)
 
 
-def backup(paths, source_paths=(), source_dir=""):
+def backup(paths, source_paths=(), source_dir="", keep_empty=False):
     """Copy everything an apply of `paths` could overwrite or remove.
 
     Directories are copied with their whole content (chezmoi can remove a
@@ -1031,7 +1038,7 @@ def backup(paths, source_paths=(), source_dir=""):
     roots = backup_roots(paths)
     sources = nested_free(p for p in source_paths if valid_target(p)
                           and os.path.lexists(os.path.join(source_dir, p)))
-    if not roots and not sources:
+    if not roots and not sources and not keep_empty:
         return ""
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     backups_fd = private_tree(PLUGIN_ID, "backups")
@@ -1082,6 +1089,293 @@ def open_backups():
                      stderr=subprocess.DEVNULL, start_new_session=True)
     return True, ""
 
+# ---------------------------------------------------------------- undo
+#
+# An action that only touches plain files and links can be undone. Before
+# it runs, the state of each path it may change is noted (type, mode);
+# after it succeeded, what it left there (type, mode, sha256 or link
+# target). Both go to undo.json in the action's backup set, beside the
+# copies of what was there before.
+#
+# `undo <set>` puts those copies back, but only when every path is still
+# exactly what the action left: anything changed since (an edit, a pull)
+# refuses the whole undo. What it overwrites is backed up first, each file
+# is written beside its target and renamed over it, and no link is
+# followed on the way. Directories are out of scope: an action that would
+# touch one gets no journal, and its backup set is restored by hand.
+
+_undo_token = ""
+
+
+def entry_state(base, rel, digest=False):
+    """{"type": file|link|absent|other, ...} for base/rel, never following
+    a link. With `digest`, a file's sha256 and size; None when it can't be
+    read in full (too large, changed while read)."""
+    path = os.path.join(base, rel)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return {"type": "absent"}
+    if stat.S_ISLNK(st.st_mode):
+        return {"type": "link", "target": os.readlink(path)}
+    if not stat.S_ISREG(st.st_mode):
+        return {"type": "other"}
+    state = {"type": "file", "mode": stat.S_IMODE(st.st_mode)}
+    if digest:
+        if st.st_size > BACKUP_MAX_BYTES:
+            return None
+        h = hashlib.sha256()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                return None
+            size = 0
+            while True:
+                chunk = os.read(fd, 1 << 16)
+                if not chunk:
+                    break
+                h.update(chunk)
+                size += len(chunk)
+        finally:
+            os.close(fd)
+        state.update(sha256=h.hexdigest(), size=size)
+    return state
+
+
+def parents_are_dirs(base, rel):
+    """Every ancestor of base/rel (below base) is a real directory."""
+    parts = rel.split("/")
+    for i in range(1, len(parts)):
+        try:
+            st = os.lstat(os.path.join(base, *parts[:i]))
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    return True
+
+
+class Journal:
+    """What one action may change, noted before it runs."""
+
+    def __init__(self, verb, base, rels, sdir=""):
+        self.verb, self.base, self.sdir = verb, base, sdir
+        self.root = HOME if base == "home" else sdir
+        self.rels = list(rels)
+        self.before = {r: entry_state(self.root, r) for r in self.rels}
+        self.ok = bool(self.rels) and len(set(self.rels)) == len(self.rels) and all(
+            valid_target(r) and parents_are_dirs(self.root, r)
+            and self.before[r]["type"] in ("file", "link", "absent") for r in self.rels)
+        if self.ok and base == "home":
+            # The backup must hold exactly these paths, not an ancestor
+            # chezmoi would have to replace.
+            existing = {r for r in self.rels if self.before[r]["type"] != "absent"}
+            self.ok = set(backup_roots(self.rels)) == existing
+
+    def save(self, backup_path):
+        """Note what the action left and write the journal; return the set
+        name, or "" when this action can't be undone."""
+        global _undo_token
+        if not self.ok or not backup_path:
+            return ""
+        after = {}
+        for r in self.rels:
+            st = entry_state(self.root, r, digest=True)
+            if st is None or st["type"] not in ("file", "link", "absent"):
+                return ""
+            after[r] = st
+        stamp = os.path.basename(backup_path)
+        data = {"version": 1, "verb": self.verb, "base": self.base, "sourceDir": self.sdir,
+                "entries": [{"rel": r, "before": self.before[r], "after": after[r]} for r in self.rels]}
+        try:
+            bfd = private_tree(PLUGIN_ID, "backups")
+            try:
+                sfd = open_private_dir(bfd, stamp, create=False)
+                try:
+                    fd = os.open(UNDO_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o600, dir_fd=sfd)
+                    try:
+                        write_all(fd, json.dumps(data).encode())
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                finally:
+                    os.close(sfd)
+            finally:
+                os.close(bfd)
+        except (OSError, UnsafeState):
+            return ""
+        _undo_token = stamp
+        return stamp
+
+
+def read_journal(sfd):
+    try:
+        fd = os.open(UNDO_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=sfd)
+    except OSError:
+        raise RuntimeError("this action can't be undone")
+    try:
+        if os.fstat(fd).st_size > UNDO_MAX_BYTES:
+            raise RuntimeError("unreadable undo journal")
+        raw = b""
+        while True:
+            chunk = os.read(fd, 1 << 16)
+            if not chunk:
+                break
+            raw += chunk
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(raw)
+        entries = data["entries"]
+        if data.get("version") != 1 or data.get("base") not in ("home", "source") or not entries:
+            raise ValueError
+        for e in entries:
+            if not valid_target(e["rel"]) or e["before"]["type"] not in ("file", "link", "absent") \
+                    or e["after"]["type"] not in ("file", "link", "absent"):
+                raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise RuntimeError("unreadable undo journal")
+    return data
+
+
+def open_parent(root, rel):
+    """fd of base/rel's parent, reached without following any link."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for name in rel.split("/")[:-1]:
+            nfd = os.open(name, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError:
+        os.close(fd)
+        raise RuntimeError("a folder of %s changed — undo refused" % clip(rel, 80))
+    return fd
+
+
+def restore_entry(root, rel, before, copy_fd):
+    """Put `before` back at root/rel: the copy under copy_fd for a file or
+    link (written beside the target, then renamed over it), or nothing."""
+    name = rel.split("/")[-1]
+    pfd = open_parent(root, rel)
+    tmp = (".pantoufles-undo-%d-%s" % (os.getpid(), name))[:200]
+    made = False  # only a temp file this call created is ever removed
+    try:
+        if before["type"] == "absent":
+            try:
+                os.unlink(name, dir_fd=pfd)
+            except FileNotFoundError:
+                pass
+        elif before["type"] == "link":
+            os.symlink(os.readlink(rel, dir_fd=copy_fd), tmp, dir_fd=pfd)
+            made = True
+            os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
+            made = False
+        else:
+            sfd = os.open(rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=copy_fd)
+            try:
+                sst = os.fstat(sfd)
+                if not stat.S_ISREG(sst.st_mode):
+                    raise RuntimeError("the backup of %s isn't a file — undo stopped" % clip(rel, 80))
+                ofd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                              0o600, dir_fd=pfd)
+                made = True
+                try:
+                    while True:
+                        chunk = os.read(sfd, 1 << 16)
+                        if not chunk:
+                            break
+                        write_all(ofd, chunk)
+                    os.fchmod(ofd, before["mode"] & 0o7777)
+                    os.utime(ofd, ns=(sst.st_atime_ns, sst.st_mtime_ns))
+                    os.fsync(ofd)
+                finally:
+                    os.close(ofd)
+            finally:
+                os.close(sfd)
+            os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
+            made = False
+        os.fsync(pfd)
+    finally:
+        if made:
+            try:
+                os.unlink(tmp, dir_fd=pfd)
+            except OSError:
+                pass
+        os.close(pfd)
+
+
+def same_state(now, then):
+    if now is None or now["type"] != then["type"]:
+        return False
+    if now["type"] == "link":
+        return now["target"] == then["target"]
+    if now["type"] == "file":
+        return (now["mode"], now["sha256"], now["size"]) == (then["mode"], then["sha256"], then["size"])
+    return True
+
+
+def undo(stamp):
+    if not STAMP_RE.match(stamp or ""):
+        raise RuntimeError("invalid backup set")
+    progress("check")
+    bfd = private_tree(PLUGIN_ID, "backups")
+    try:
+        try:
+            sfd = open_private_dir(bfd, stamp, create=False)
+        except UnsafeState:
+            raise RuntimeError("that backup set is gone — nothing to undo")
+        try:
+            try:
+                os.stat(UNDONE_FILE, dir_fd=sfd, follow_symlinks=False)
+                raise RuntimeError("already undone")
+            except FileNotFoundError:
+                pass
+            data = read_journal(sfd)
+            require_idle_repo()
+            if data["base"] == "home":
+                root, copies, prefix = HOME, sfd, ""
+            else:
+                root = source_dir()
+                if root != data.get("sourceDir"):
+                    raise RuntimeError("the chezmoi source moved — undo refused")
+                prefix = SOURCE_BACKUP
+            entries = data["entries"]
+            for e in entries:
+                if not parents_are_dirs(root, e["rel"]) or not same_state(
+                        entry_state(root, e["rel"], digest=True), e["after"]):
+                    raise RuntimeError("%s changed since — undo refused, nothing touched" % clip(e["rel"], 80))
+            rels = [e["rel"] for e in entries]
+            progress("backup", len(rels))
+            if data["base"] == "home":
+                backup(rels)
+            else:
+                backup([], rels, root)
+            progress("restore", len(rels))
+            cfd = os.open(prefix, DIR_FLAGS, dir_fd=sfd) if prefix else os.dup(sfd)
+            try:
+                done = 0
+                try:
+                    for e in entries:
+                        restore_entry(root, e["rel"], e["before"], cfd)
+                        done += 1
+                except (OSError, RuntimeError) as err:
+                    raise RuntimeError("undo stopped after %d of %d file(s): %s — what it replaced is in the "
+                                       "newest backup set" % (done, len(entries), getattr(err, "strerror", None) or err))
+            finally:
+                os.close(cfd)
+            fd = os.open(UNDONE_FILE, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=sfd)
+            os.close(fd)
+        finally:
+            os.close(sfd)
+    finally:
+        os.close(bfd)
+    if data["base"] == "home":
+        return True, "chezmoi now sees %s as changed on this machine" % (
+            "it" if len(entries) == 1 else "them")
+    return True, ""
+
 
 def action(argv):
     verb = argv[0]
@@ -1093,10 +1387,15 @@ def action(argv):
             raise RuntimeError("scripts only run with Apply all")
         require_idle_repo()
         require_real_parents(arg)
-        backup([arg])
+        journal = Journal("apply", "home", [arg])
+        progress("backup", 1)
+        saved = backup([arg], keep_empty=journal.ok)
+        progress("apply")
         # --recursive=false: on a directory entry, only that entry — never
         # its children, which weren't backed up.
         code, out, err = cz("apply", "--force", "--recursive=false", "--", os.path.join(HOME, arg), timeout=120)
+        if code == 0:
+            journal.save(saved)
         return code == 0, short_error(err, out)
 
     if verb == "readd":
@@ -1109,12 +1408,18 @@ def action(argv):
             raise RuntimeError("this file only changed in chezmoi — use Take chezmoi's or Merge")
         require_idle_repo()
         sdir, rels = source_rels([arg])
-        backup([], rels, sdir)
+        journal = Journal("readd", "source", rels, sdir)
+        progress("backup", 1)
+        saved = backup([], rels, sdir, keep_empty=journal.ok)
+        progress("readd")
         code, out, err = cz("re-add", "--recursive=false", "--", os.path.join(HOME, arg), timeout=120)
         if code == 0:
             # re-add silently skips templates; say so instead of claiming success.
             if arg in {e["path"] for e in parse_status(cz("status")[1])}:
                 return False, "chezmoi left this file unchanged (template?) — use Merge"
+            # A re-add that renamed the source (new attributes) isn't undone.
+            if source_rels([arg])[1] == rels:
+                journal.save(saved)
         return code == 0, short_error(err, out)
 
     if verb == "forget":
@@ -1126,8 +1431,13 @@ def action(argv):
         for rel in rels:
             if not stat.S_ISREG(os.lstat(os.path.join(sdir, rel)).st_mode):
                 raise RuntimeError("its chezmoi source isn't a plain file — forget it with chezmoi directly")
-        backup([], rels, sdir)
+        journal = Journal("forget", "source", rels, sdir)
+        progress("backup", 1)
+        saved = backup([], rels, sdir, keep_empty=journal.ok)
+        progress("forget")
         code, out, err = cz("forget", "--force", "--", os.path.join(HOME, arg), timeout=60)
+        if code == 0:
+            journal.save(saved)
         return code == 0, short_error(err, out)
 
     if verb == "apply-all":
@@ -1137,6 +1447,7 @@ def action(argv):
         # order, parents first, as --recursive=false needs.
         # Scripts are never run from the panel: what they change can't be
         # backed up. `chezmoi apply` in a terminal runs them.
+        progress("check")
         entries = current_entries(strict=True)
         scripts = sum(1 for e in entries.values() if e["apply"] == "R")
         paths = [p for p, e in entries.items() if e["apply"] != "R"]
@@ -1149,13 +1460,19 @@ def action(argv):
         require_idle_repo()
         # Everything listed that exists here: modified, removed, or replaced
         # by another type — directories included.
-        backup(paths)
+        journal = Journal("apply-all", "home", paths)
+        progress("backup", len(paths))
+        saved = backup(paths, keep_empty=journal.ok)
+        progress("apply")
         code, out, err = cz("apply", "--force", "--recursive=false", "--", *targets, timeout=600)
+        if code == 0:
+            journal.save(saved)
         return code == 0, short_error(err, out) or note
 
     if verb == "readd-all":
         # Only files changed on this machine, passed explicitly; their
         # chezmoi sources are backed up first.
+        progress("check")
         entries = current_entries(strict=True)
         paths = [p for p, e in entries.items() if e["local"] != " " and e["apply"] not in ("A", "R")]
         skipped = len(entries) - len(paths)
@@ -1167,12 +1484,18 @@ def action(argv):
             raise RuntimeError("too many changes to keep from the panel — use chezmoi re-add")
         require_idle_repo()
         sdir, rels = source_rels(paths)
-        backup([], rels, sdir)
+        journal = Journal("readd-all", "source", rels, sdir)
+        progress("backup", len(paths))
+        saved = backup([], rels, sdir, keep_empty=journal.ok)
+        progress("readd")
         code, out, err = cz("re-add", "--recursive=false", "--", *targets, timeout=300)
+        if code == 0 and source_rels(paths)[1] == rels:
+            journal.save(saved)
         return code == 0, short_error(err, out) or note
 
     if verb == "pull":
         require_idle_repo()
+        progress("pull")
         code, out, err = git("pull", "--rebase", "--autostash", timeout=120)
         if code == 0:
             if repo_operation():
@@ -1185,10 +1508,14 @@ def action(argv):
         if repo_operation() == "rebase":
             # Don't leave conflict markers in the source: undo the rebase
             # (autostash is restored) and let the user resolve it in lazygit.
+            progress("undo")
             acode, _, _ = git("rebase", "--abort", timeout=60)
             message += (" — pull undone, nothing changed; resolve it in lazygit" if acode == 0
                         else " — the repo is mid-rebase; finish it in lazygit")
         return False, message
+
+    if verb == "undo":
+        return undo(arg)
 
     if verb == "commit-push":
         return commit_push(argv[1] if len(argv) > 1 else "", argv[2] if len(argv) > 2 else "",
@@ -1306,6 +1633,7 @@ def commit_push(expected, message_arg, push_token=""):
     a private index; the real index is only touched after a successful
     commit, and only for the paths that commit changed.
     """
+    progress("check")
     require_idle_repo()
     gitdir = git_dir()
     if os.path.lexists(os.path.join(gitdir, "index.lock")):
@@ -1346,6 +1674,7 @@ def commit_push(expected, message_arg, push_token=""):
             if repo_fingerprint()[2] != expected:
                 raise RuntimeError("the repo changed while committing — nothing committed, try again")
             if names:
+                progress("commit", len(names))
                 ienv = index_env(index)
                 code, tree, err = git("write-tree", timeout=60, extra_env=ienv)
                 if code != 0:
@@ -1397,6 +1726,7 @@ def commit_push(expected, message_arg, push_token=""):
     if grafted() or git_out("rev-parse", "--is-shallow-repository") != "false":
         return False, "%s; grafted or shallow history — push from lazygit" % done_text
     url = target["url"]
+    progress("contact")
     tip, err = remote_tip(url, target["dest"])
     if err:
         return False, "%s; can't reach the push destination: %s" % (done_text, err)
@@ -1430,6 +1760,7 @@ def commit_push(expected, message_arg, push_token=""):
     gate = push_gate(head, target["dest"], tip)
     if gate is None:
         return False, "%s; the push check can't run here — push from lazygit" % done_text
+    progress("push")
     code, out, err = git("push", "--no-follow-tags", "--recurse-submodules=no", "--", url,
                          "%s:%s" % (head, target["dest"]), timeout=120,
                          extra_env=dict(gate, **config_env(redirect_pairs(url) + [("core.hooksPath", HOOK_DIR)])))
@@ -1761,6 +2092,18 @@ def default_message(names):
     return "Update %s%s (from %s)" % (shown, more, host)
 
 
+def progress(stage, n=None):
+    """Tell the panel which stage an action has reached (one stderr line)."""
+    data = {"stage": stage}
+    if n is not None:
+        data["n"] = int(n)
+    try:
+        sys.stderr.write("@progress " + json.dumps(data) + "\n")
+        sys.stderr.flush()
+    except (BrokenPipeError, ValueError):
+        pass
+
+
 def emit(text):
     try:
         sys.stdout.write(text + "\n")
@@ -1804,7 +2147,10 @@ def main(argv):
         ok, message = open_backups() if verb == "open-backups" else action(argv)
     except (RuntimeError, OSError) as e:
         ok, message = False, clip(str(e), 300)
-    emit(json.dumps({"ok": ok, "message": message}))
+    result = {"ok": ok, "message": message}
+    if ok and _undo_token:
+        result["undo"] = _undo_token
+    emit(json.dumps(result))
     return 0
 
 

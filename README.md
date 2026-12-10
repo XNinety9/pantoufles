@@ -9,6 +9,12 @@ lets you read each diff, and decide file by file — or all at once when you're 
 ## Features
 
 - **Bar badge** with the number of files that differ from chezmoi (dimmed when everything is in sync).
+  While an action runs, the icon turns into a spinner and its tooltip says where it is; if it
+  fails with the panel closed, the icon turns urgent until you open the panel.
+- **Always says what it's doing**: a status bar at the bottom of the panel shows the running
+  action, its stage (`2/4 · Pushing to origin/main`) and how long it has taken; results fade,
+  failures stay until dismissed, with **Retry**. An action that ends while the panel is closed
+  sends a notification (click it to open the panel).
 - **Colored diff per file**, following your theme: `−` is chezmoi's version, `+` is this machine's.
 - **Decide file by file**: the file under the cursor opens its diff; the resolved file leaves the
   list and the next one opens, so a review is just `j`, `s`, `a`…
@@ -33,6 +39,12 @@ lets you read each diff, and decide file by file — or all at once when you're 
   20 kept). A copy is all or nothing: if it can't be completed (disk nearly full, unsafe
   directory, more than 512 MiB or 50,000 entries), the partial set is removed and nothing is
   changed.
+- **Undo** (`u`, or the button next to the result): puts back what the last Keep mine, Take
+  chezmoi's, Forget, Keep all mine or Apply all changed, from the backup made before it. Only
+  until the next action, only for plain files and links, and only if every file is still exactly
+  what the action left: anything changed since refuses the whole undo. What the undo overwrites is
+  backed up first. After undoing an apply, chezmoi sees the file as changed on this machine (its
+  own record of the last apply isn't rolled back). Pull and Commit & push can't be undone.
 - **Dotfiles repo**: branch, ahead/behind, every uncommitted file, **Pull**
   (`git pull --rebase --autostash`) and **Commit & push** with an optional message
   (an automatic one otherwise), plus one-click lazygit. Commit & push commits exactly the files
@@ -101,6 +113,8 @@ source repo in lazygit.
 | `L` | Open lazygit |
 | `b` | Open the backups folder |
 | `r` | Refresh |
+| `x` | Dismiss the status message |
+| `u` | Undo the last action (until the next one) |
 
 Settings (Setup › Plugins, or `omarchy bar set x99.pantoufles <key> <value>`):
 
@@ -139,6 +153,9 @@ Backups, if you want them gone too: `rm -rf ~/.local/state/x99.pantoufles`.
 ```bash
 python3 -I -m unittest discover -s tests   # backend + plain-text guard
 node --test tests/                          # Model.js
+for t in tests/qml/tst_*.qml; do            # SafeTextField.qml, Service.qml
+  QT_QPA_PLATFORM=offscreen /usr/lib/qt6/bin/qmltestrunner -import tests/qml/imports -input "$t"
+done
 omarchy plugin validate .
 ```
 

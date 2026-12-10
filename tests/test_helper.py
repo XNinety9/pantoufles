@@ -151,6 +151,23 @@ elif cmd == "merge":
     import shutil
     tool = os.environ.get("STUB_MERGE", "vimdiff")
     with open(log, "a") as f: f.write("merge-tool %s\\n" % shutil.which(tool))
+elif cmd in ("apply", "re-add", "forget") and os.environ.get("STUB_ACT"):
+    # Really act on the files, so undo has something to undo.
+    home = os.environ["HOME"]
+    for t in args[args.index("--") + 1:]:
+        rel = os.path.relpath(t, home)
+        src = os.path.join(d, "src", "/".join(("dot_" + p[1:]) if p.startswith(".") else p for p in rel.split("/")))
+        if cmd == "apply":
+            os.makedirs(os.path.dirname(t), exist_ok=True)
+            with open(t, "w") as f: f.write("chezmoi content\\n")
+        elif cmd == "re-add":
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            with open(t) as i, open(src, "w") as f: f.write(i.read())
+            sp = os.path.join(d, "status")
+            lines = [l for l in open(sp).read().splitlines(True) if l[3:].strip() != rel]
+            with open(sp, "w") as f: f.write("".join(lines))
+        else:
+            os.remove(src)
 elif cmd in ("apply", "re-add", "forget"): pass
 """
 
@@ -207,6 +224,106 @@ class StubCase(unittest.TestCase):
             return []
         with open(self.log) as f:
             return f.read().splitlines()
+
+
+class UndoTest(StubCase):
+    def act(self, *args):
+        return self.run_helper(*args, STUB_ACT="1")
+
+    def read(self, *parts):
+        with open(os.path.join(*parts)) as f:
+            return f.read()
+
+    def sets(self):
+        d = os.path.join(self.home, ".local", "state", "x99.pantoufles", "backups")
+        return sorted(os.listdir(d)) if os.path.isdir(d) else []
+
+    def test_apply_then_undo_puts_the_local_file_back(self):
+        path = os.path.join(self.home, ".config", "app.conf")
+        os.chmod(path, 0o640)
+        r = self.act("apply", ".config/app.conf")
+        self.assertTrue(r["ok"], r)
+        self.assertRegex(r["undo"], r"^\d{8}-\d{6}-\d{6}$")
+        self.assertEqual(self.read(path), "chezmoi content\n")
+        u = self.act("undo", r["undo"])
+        self.assertTrue(u["ok"], u)
+        self.assertIn("changed on this machine", u["message"])
+        self.assertNotIn("undo", u)
+        self.assertEqual(self.read(path), "local content\n")
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o640)
+        # What the undo replaced was backed up in a set of its own.
+        self.assertEqual(len(self.sets()), 2)
+        self.assertEqual(self.read(self.home, ".local", "state", "x99.pantoufles", "backups",
+                                   self.sets()[-1], ".config", "app.conf"), "chezmoi content\n")
+        again = self.act("undo", r["undo"])
+        self.assertFalse(again["ok"])
+        self.assertIn("already undone", again["message"])
+
+    def test_undo_refuses_a_file_changed_since(self):
+        path = os.path.join(self.home, ".config", "app.conf")
+        r = self.act("apply", ".config/app.conf")
+        with open(path, "w") as f:
+            f.write("edited after the apply\n")
+        u = self.act("undo", r["undo"])
+        self.assertFalse(u["ok"])
+        self.assertIn("changed since", u["message"])
+        self.assertEqual(self.read(path), "edited after the apply\n")
+        self.assertEqual(len(self.sets()), 1)
+
+    def test_undo_of_a_created_file_removes_it(self):
+        path = os.path.join(self.home, ".config", "new.conf")
+        r = self.act("apply", ".config/new.conf")
+        self.assertTrue(os.path.exists(path))
+        u = self.act("undo", r["undo"])
+        self.assertTrue(u["ok"], u)
+        self.assertFalse(os.path.lexists(path))
+
+    def test_undo_never_writes_through_a_swapped_in_link(self):
+        r = self.act("apply", ".config/app.conf")
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        os.rename(os.path.join(self.home, ".config"), elsewhere)
+        os.symlink(elsewhere, os.path.join(self.home, ".config"))
+        u = self.act("undo", r["undo"])
+        self.assertFalse(u["ok"])
+        self.assertEqual(self.read(elsewhere, "app.conf"), "chezmoi content\n")
+
+    def test_keep_mine_then_undo_puts_the_source_back(self):
+        src = os.path.join(self.stub_dir, "src", "dot_config", "app.conf")
+        os.makedirs(os.path.dirname(src))
+        with open(src, "w") as f:
+            f.write("source before\n")
+        r = self.act("readd", ".config/app.conf")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.read(src), "local content\n")
+        u = self.act("undo", r["undo"])
+        self.assertTrue(u["ok"], u)
+        self.assertEqual(self.read(src), "source before\n")
+        self.assertEqual(self.read(self.home, ".local", "state", "x99.pantoufles", "backups", self.sets()[-1],
+                                   "chezmoi-source", "dot_config", "app.conf"), "local content\n")
+
+    def test_apply_all_is_undone_as_a_whole(self):
+        r = self.act("apply-all")
+        self.assertTrue(r["ok"], r)
+        for rel in (".config/app.conf", ".config/new.conf", ".zshrc"):
+            self.assertEqual(self.read(self.home, rel), "chezmoi content\n")
+        u = self.act("undo", r["undo"])
+        self.assertTrue(u["ok"], u)
+        self.assertIn("them", u["message"])
+        self.assertEqual(self.read(self.home, ".config", "app.conf"), "local content\n")
+        self.assertFalse(os.path.lexists(os.path.join(self.home, ".config", "new.conf")))
+        self.assertFalse(os.path.lexists(os.path.join(self.home, ".zshrc")))
+
+    def test_directories_get_no_undo(self):
+        with open(os.path.join(self.stub_dir, "status"), "w") as f:
+            f.write("MM .config\n")
+        r = self.run_helper("apply", ".config")
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn("undo", r)
+
+    def test_undo_rejects_bad_set_names_and_missing_journals(self):
+        for bad in ["../x", "", "20260101-000000-000000/..", "nope"]:
+            self.assertFalse(self.act("undo", bad)["ok"], bad)
+        self.assertIn("gone", self.act("undo", "20260101-000000-000000")["message"])
 
 
 class HelperTest(StubCase):
@@ -282,6 +399,24 @@ class HelperTest(StubCase):
         self.assertEqual(len(sets), 1)
         with open(os.path.join(backups, sets[0], ".config", "app.conf")) as f:
             self.assertEqual(f.read(), "local content\n")
+
+    def stages(self, p):
+        out = []
+        for line in p.stderr.splitlines():
+            if line.startswith("@progress "):
+                out.append(json.loads(line[len("@progress "):]))
+        return out
+
+    def test_actions_report_their_stages_on_stderr(self):
+        p = self.run_helper("apply", ".config/app.conf", raw=True)
+        self.assertTrue(json.loads(p.stdout)["ok"])
+        self.assertEqual(self.stages(p), [{"stage": "backup", "n": 1}, {"stage": "apply"}])
+        g = self.run_helper("snapshot")["git"]
+        p = self.run_helper("commit-push", g["fingerprint"], "", g["push"]["token"], raw=True)
+        self.assertTrue(json.loads(p.stdout)["ok"], p.stdout)
+        self.assertEqual([s["stage"] for s in self.stages(p)], ["check", "commit", "contact", "push"])
+        # stdout stays the single JSON result line.
+        self.assertEqual(len(p.stdout.strip().splitlines()), 1)
 
     def test_rejects_paths_not_in_status(self):
         for bad in ["../etc/passwd", "/etc/passwd", ".bashrc", ""]:
@@ -705,7 +840,7 @@ class DirectoryBackupTest(StubCase):
         self.make_tree()
         order = []
         real = h.backup
-        h.backup = lambda paths: order.append(("backup", paths)) or real(paths)
+        h.backup = lambda paths, **k: order.append(("backup", paths)) or real(paths, **k)
         h.require_target = lambda p: {"path": p, "local": " ", "apply": "M"}
         h.cz = lambda *a, **k: order.append(("cz",) + a) or (0, "", "")
         h.action(["apply", ".config/tool"])
@@ -736,7 +871,7 @@ class DirectoryBackupTest(StubCase):
             ".config/app.conf": {"path": ".config/app.conf", "local": "M", "apply": "A"},
             "run_once.sh": {"path": "run_once.sh", "local": " ", "apply": "R"},
         }
-        h.backup = lambda paths: seen.extend(paths) or ""
+        h.backup = lambda paths, **k: seen.extend(paths) or ""
         h.cz = lambda *a, **k: (0, "", "")
         h.action(["apply-all"])
         self.assertEqual(sorted(seen), [".config/app.conf", ".config/tool"])

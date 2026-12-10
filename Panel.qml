@@ -50,7 +50,15 @@ Panel {
   readonly property bool vertical: bar ? bar.vertical === true : false
   readonly property bool showCount: setting("showCount", true) !== false
 
-  readonly property var files: cz.files
+  // The list as shown: filtered with `/`, grouped by folder when long.
+  property string filterText: ""
+  property bool filterActive: false
+  readonly property var arranged: Model.arrange(cz.files, filterText)
+  readonly property var files: arranged.files
+  property bool helpOpen: false
+  // The per-file button under the mouse: its diff shows which lines go.
+  property string previewVerb: ""
+  property string previewPath: ""
   readonly property var selectedFile: cursorIndex >= 0 && cursorIndex < files.length ? files[cursorIndex] : null
 
   // ---------------------------------------------------------------- strings
@@ -66,18 +74,113 @@ Panel {
     return strings.tn("hero.drift", cz.count).arg(Commons.I18n.formatNumber(cz.count))
   }
 
-  function resultText() {
+  // Ticks while the panel is open so "checked 2 min ago" stays true.
+  property double now: Date.now()
+  Timer {
+    interval: 15000
+    repeat: true
+    running: root.opened
+    triggeredOnStart: true
+    onTriggered: root.now = Date.now()
+  }
+
+  // How fresh the list is: "checking…" during a refresh, else its age.
+  function freshness() {
+    if (cz.refreshing) return strings.t("fresh.checking")
+    if (cz.lastUpdated <= 0) return ""
+    var minutes = Math.floor(Math.max(0, root.now - cz.lastUpdated) / 60000)
+    if (minutes < 1) return strings.t("fresh.now")
+    if (minutes < 60) return strings.tn("fresh.minutes", minutes).arg(Commons.I18n.formatNumber(minutes))
+    var hours = Math.floor(minutes / 60)
+    return strings.tn("fresh.hours", hours).arg(Commons.I18n.formatNumber(hours))
+  }
+
+  function heroLine() {
+    var fresh = cz.installed && cz.loaded ? freshness() : ""
+    return heroMeta() + (fresh !== "" ? " · " + fresh : "")
+  }
+
+  function isFileVerb(verb) { return verb === "apply" || verb === "readd" || verb === "forget" }
+
+  function fileByPath(path) {
+    for (var i = 0; i < files.length; i++) if (files[i].path === path) return files[i]
+    return null
+  }
+
+  // "2/4 · Pushing to origin/main" for an action with several stages (or
+  // a pull being undone), "" otherwise. Before the helper reports its first
+  // stage, the first one it will go through.
+  function stageText() {
+    var plan = Model.stagesFor(cz.runningAction)
+    var stage = cz.runningStage !== "" ? cz.runningStage : (plan.length > 1 ? plan[0] : "")
+    if (stage === "" || (plan.length < 2 && stage !== "undo")) return ""
+    var n = cz.runningStageCount
+    var text
+    if (stage === "backup" || stage === "commit" || stage === "restore")
+      text = n >= 0 ? strings.tn("stage." + stage, n).arg(Commons.I18n.formatNumber(n)) : strings.t("stage." + stage + "Some")
+    else
+      text = strings.t("stage." + stage)
+    if (text.indexOf("%1") !== -1)
+      text = text.arg(cz.push.remote ? String(cz.push.remote) + "/" + String(cz.push.branch) : "")
+    var i = plan.indexOf(stage)
+    if (i < 0) return text
+    return strings.t("stage.step").arg(Commons.I18n.formatNumber(i + 1)).arg(Commons.I18n.formatNumber(plan.length)).arg(text)
+  }
+
+  function runningText() {
+    var running = strings.t("running." + cz.runningAction)
+    if (running.indexOf("%1") !== -1) running = running.arg(Model.splitPath(cz.runningTarget).name)
+    return running
+  }
+
+  // The outcome of an action, as the status bar and notifications say it.
+  function resultText(verb, target, ok, message) {
+    var detail = message !== "" ? " — " + message : ""
+    if (!ok) return strings.t("status.failed").arg(verbLabel(verb)) + detail
+    var done = strings.t("done." + verb)
+    if (done.indexOf("%1") !== -1) done = done.arg(Model.splitPath(target).name)
+    return done + detail
+  }
+
+  // What the status bar says: {tone: busy|ok|error, text, detail, retry},
+  // or null when there is nothing to say and the key hints show instead.
+  function statusInfo() {
+    if (cz.busy) return { tone: "busy", text: runningText(), detail: stageText(), retry: false }
     var r = cz.lastResult
-    if (cz.busy) {
-      var what = cz.runningTarget !== "" ? Model.splitPath(cz.runningTarget).name : ""
-      return strings.t("status.running").arg(verbLabel(cz.runningAction)).arg(what).trim()
+    var t = cz.terminal
+    // A Merge/Edit terminal is open: unless something failed, say so.
+    if (t && !(r && !r.ok)) {
+      return { tone: "wait", text: strings.t("term." + t.verb).arg(Model.splitPath(t.path).name), retry: false }
     }
-    if (!r) return ""
-    var name = r.target ? Model.splitPath(r.target).name : ""
-    var done = strings.t("done." + r.verb)
-    if (done.indexOf("%1") !== -1) done = done.arg(name)
-    if (r.ok) return ("✓ " + done + (r.message !== "" ? " — " + r.message : "")).trim()
-    return "✗ " + strings.t("status.failed").arg(verbLabel(r.verb)) + (r.message !== "" ? " — " + r.message : "")
+    if (r && r.info !== undefined) {
+      var key = "term." + r.verb.replace(/^term-/, "") + (r.info ? ".still" : ".done")
+      return { tone: r.info ? "info" : "ok", text: strings.t(key).arg(Model.splitPath(r.target).name), retry: false }
+    }
+    if (r && r.back) {
+      var back = r.back === 1 ? strings.t("status.back").arg(Model.splitPath(r.target).name)
+        : strings.tn("status.backMany", r.back).arg(Commons.I18n.formatNumber(r.back))
+      return { tone: "error", text: back, retry: false }
+    }
+    if (r) {
+      // An undo that was refused would be refused again.
+      var canRetry = !r.ok && r.verb !== "undo" && (!isFileVerb(r.verb) || fileByPath(r.target) !== null)
+      return { tone: r.ok ? "ok" : "error", text: resultText(r.verb, r.target, r.ok, r.message), retry: canRetry }
+    }
+    if (cz.lastError !== "") return { tone: "error", text: cz.lastError, retry: true }
+    return null
+  }
+
+  // Run again what just failed, through the same path the user took
+  // (confirmations included), against the panel's current state.
+  function retry() {
+    var r = cz.lastResult
+    if (!r) { cz.refresh(); return }
+    var verb = r.verb, target = r.target
+    cz.dismissResult()
+    if (verb === "pull") cz.run("pull")
+    else if (verb === "commit-push") commitPush()
+    else if (verb === "apply-all" || verb === "readd-all") askConfirm(verb)
+    else { var f = fileByPath(target); if (f) fileAction(verb, f) }
   }
 
   // ---------------------------------------------------------------- cursor
@@ -137,7 +240,8 @@ Panel {
 
   function fileAction(verb, file) {
     var f = file || selectedFile
-    if (!f || cz.busy || !Model.canDo(f, verb)) return
+    if (cz.busy) { cz.refused(); return }
+    if (!f || !Model.canDo(f, verb)) return
     if (verb === "merge") { cz.merge(f.path); return }
     if (verb === "edit") { cz.editSource(f.path); return }
     if (verb === "forget") { askConfirm("forget", f.path); return }
@@ -145,7 +249,8 @@ Panel {
   }
 
   function askConfirm(verb, target) {
-    if (cz.busy || !confirmDialog) return
+    if (cz.busy) { cz.refused(); return }
+    if (!confirmDialog) return
     if (verb === "apply-all" && cz.applyCount === 0) return
     if (verb === "readd-all" && cz.keepCount === 0) return
     pendingConfirm = verb
@@ -163,15 +268,66 @@ Panel {
     if (panel.loadedContent) panel.loadedContent.forceActiveFocus()
   }
 
+  // The question, then the files it is about (the first eight).
   function confirmMessage() {
-    if (pendingConfirm === "apply-all") return strings.tn("confirm.applyAll", cz.applyCount).arg(Commons.I18n.formatNumber(cz.applyCount))
-    if (pendingConfirm === "readd-all") return strings.tn("confirm.readdAll", cz.keepCount).arg(Commons.I18n.formatNumber(cz.keepCount))
-    if (pendingConfirm === "forget") return strings.t("confirm.forget")
-    return ""
+    var head = "", paths = [], extra = 0
+    if (pendingConfirm === "apply-all") {
+      head = strings.tn("confirm.applyAll", cz.applyCount).arg(Commons.I18n.formatNumber(cz.applyCount))
+      paths = Model.bulkTargets("apply-all", cz.files).map(function(f) { return f.path })
+      extra = cz.moreFiles
+    } else if (pendingConfirm === "readd-all") {
+      head = strings.tn("confirm.readdAll", cz.keepCount).arg(Commons.I18n.formatNumber(cz.keepCount))
+      paths = Model.bulkTargets("readd-all", cz.files).map(function(f) { return f.path })
+    } else if (pendingConfirm === "forget") {
+      head = strings.t("confirm.forget")
+      paths = [pendingTarget]
+    } else {
+      return ""
+    }
+    var list = Model.confirmList(paths, extra, 8)
+    var body = list.lines.map(function(path) { return "• ~/" + path }).join("\n")
+    if (list.more > 0) body += "\n" + strings.tn("confirm.more", list.more).arg(Commons.I18n.formatNumber(list.more))
+    return head + (body !== "" ? "\n\n" + body : "")
+  }
+
+  // Under "everything is in sync": how the dotfiles repo stands.
+  function cleanDetail() {
+    if (!cz.git || cz.git.available === false) return strings.t("empty.detail")
+    if (cz.gitOperation !== "") return strings.t("clean.repoBusy")
+    if (cz.gitDirty > 0) return strings.tn("clean.repoDirty", cz.gitDirty).arg(Commons.I18n.formatNumber(cz.gitDirty))
+    if (cz.behind > 0) return strings.tn("clean.repoBehind", cz.behind).arg(Commons.I18n.formatNumber(cz.behind))
+    var ahead = Math.max(cz.ahead, cz.pushAhead)
+    if (ahead > 0) return strings.tn("clean.repoAhead", ahead).arg(Commons.I18n.formatNumber(ahead))
+    var upstream = String(cz.git.upstream || "")
+    return upstream !== "" ? strings.t("clean.repoSynced").arg(upstream) : strings.t("clean.repoClean")
+  }
+
+  // Keys, in the order the help lists them: [keys, what they do].
+  readonly property var helpRows: [
+    ["j / k", strings.t("help.move")], ["⏎ / Space", strings.t("help.open")],
+    ["s", strings.t("help.readd")], ["a", strings.t("help.apply")],
+    ["m", strings.t("help.merge")], ["e", strings.t("help.edit")], ["f", strings.t("help.forget")],
+    ["S / A", strings.t("help.bulk")], ["u", strings.t("help.undo")], ["/", strings.t("help.filter")],
+    ["p", strings.t("help.pull")], ["c", strings.t("help.commit")], ["L", strings.t("help.lazygit")],
+    ["b", strings.t("help.backups")], ["r", strings.t("help.refresh")], ["x", strings.t("help.dismiss")],
+    ["?", strings.t("help.help")], ["Esc", strings.t("help.close")]
+  ]
+
+  function openFilter() {
+    filterActive = true
+    var field = panel.loadedContent ? panel.loadedContent.filterField : null
+    if (field) field.forceActiveFocus()
+  }
+
+  // Esc in the filter: drop it and go back to the list.
+  function clearFilter() {
+    filterText = ""
+    filterActive = false
+    if (panel.loadedContent) panel.loadedContent.forceActiveFocus()
   }
 
   function commitPush() {
-    if (cz.busy) return
+    if (cz.busy) { cz.refused(); return }
     // The fingerprint of the change list on screen and the token of the
     // push destination on screen: the helper commits only that exact set
     // and pushes only there.
@@ -179,10 +335,41 @@ Panel {
            String(cz.push.token || ""))
   }
 
+  // An action that failed while the panel was closed: the bar icon stays in
+  // the urgent colour until the panel is opened.
+  property bool needsAttention: false
+
+  // The panel was closed before the action ended: say how it went. The
+  // text is neutralized (the daemon reads markup, see Model.notificationText)
+  // and goes as its own argument, never through a shell; clicking the
+  // notification opens the panel.
+  function notifyResult(verb, target, ok, message) {
+    Quickshell.execDetached(["omarchy-notification-send",
+      "--app-name", "Pantoufles", "-g", ok ? "󰋜" : "󰀨", "-u", ok ? "low" : "normal",
+      "Pantoufles", Model.notificationText(resultText(verb, target, ok, message)),
+      "--exec", "omarchy-shell", root.ipcTarget, "open"])
+  }
+
+  // The bar icon's tooltip: what runs, what failed, or the drift count.
+  function barTooltip() {
+    if (cz.busy) {
+      var stage = stageText()
+      return runningText() + (stage !== "" ? "\n" + stage : "")
+    }
+    if (cz.terminal) return strings.t("term." + cz.terminal.verb).arg(Model.splitPath(cz.terminal.path).name)
+    if (needsAttention && cz.lastResult && !cz.lastResult.ok)
+      return resultText(cz.lastResult.verb, cz.lastResult.target, false, cz.lastResult.message)
+    return heroMeta()
+  }
+
   Connections {
     target: cz
     function onActionFinished(verb, target, ok, message) {
       if (verb === "commit-push" && ok) root.commitMessage = ""
+      if (!root.opened) {
+        root.notifyResult(verb, target, ok, message)
+        if (!ok) root.needsAttention = true
+      }
     }
   }
 
@@ -192,6 +379,11 @@ Panel {
   implicitHeight: button.implicitHeight
 
   onOpenedChanged: if (opened) {
+    needsAttention = false
+    // Each opening starts from the whole list.
+    filterText = ""
+    filterActive = false
+    helpOpen = false
     cursorActive = false
     themeFile.reload()
     cz.refresh()
@@ -234,10 +426,19 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: "󰋜"
+    // While an action runs the house becomes a spinner, so an action left
+    // running with the panel closed still shows; a failure meanwhile turns
+    // it urgent until the panel is opened.
+    text: cz.busy ? "󰝲" : "󰋜"
+    active: root.needsAttention
     labelText: root.showCount && cz.count > 0 && !root.vertical ? Commons.I18n.formatNumber(cz.count) : ""
-    opacity: cz.count > 0 || cz.gitDirty > 0 || cz.ahead > 0 ? 1.0 : 0.55
-    tooltipText: ""
+    opacity: cz.busy || root.needsAttention || cz.count > 0 || cz.gitDirty > 0 || cz.ahead > 0 ? 1.0 : 0.55
+    tooltipText: root.barTooltip()
+    NumberAnimation on textRotation {
+      running: cz.busy && !Style.reduceMotion
+      from: 0; to: 360; duration: Style.duration(900); loops: Animation.Infinite
+      onRunningChanged: if (!running) button.textRotation = 0
+    }
     onPressed: function(b) {
       if (b === Qt.RightButton) cz.refresh()
       else if (b === Qt.MiddleButton) cz.openLazygit()
@@ -263,20 +464,30 @@ Panel {
       property alias fileColumn: fileColumn
       property alias commitField: commitInput
       property alias confirmDialog: confirm
+      property alias filterField: filterInput
 
       anchors.fill: parent
-      implicitHeight: topBlock.implicitHeight + Style.space(12) + column.implicitHeight + Style.space(10) + footer.implicitHeight
-      blocked: commitInput.activeFocus || confirm.opened
+      implicitHeight: topBlock.implicitHeight + Style.space(12) + column.implicitHeight + Style.space(10) + statusArea.implicitHeight
+      blocked: commitInput.activeFocus || filterInput.activeFocus || confirm.opened
 
-      onMoveRequested: function(dx, dy) { if (dy !== 0) root.moveCursor(dy) }
+      onMoveRequested: function(dx, dy) { if (root.helpOpen) return; if (dy !== 0) root.moveCursor(dy) }
       onActivateRequested: {
+        if (root.helpOpen) { root.helpOpen = false; return }
         if (!root.cursorActive) { root.cursorActive = true; if (root.cursorIndex < 0) root.setCursor(0); return }
         if (root.selectedFile) root.toggleOpen(root.selectedFile.path)
       }
-      onCloseRequested: root.close()
+      onCloseRequested: {
+        if (root.helpOpen) root.helpOpen = false
+        else root.close()
+      }
+      // The kit reads x (and Delete) as "delete": here it dismisses the message.
+      onDeleteRequested: { if (root.helpOpen) root.helpOpen = false; else cz.dismissResult() }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
-        if (t === "a") root.fileAction("apply")
+        if (root.helpOpen) { root.helpOpen = false; return }
+        if (t === "?") root.helpOpen = true
+        else if (t === "/") root.openFilter()
+        else if (t === "a") root.fileAction("apply")
         else if (t === "s") root.fileAction("readd")
         else if (t === "m") root.fileAction("merge")
         else if (t === "e") root.fileAction("edit")
@@ -284,10 +495,56 @@ Panel {
         else if (t === "A") root.askConfirm("apply-all")
         else if (t === "S") root.askConfirm("readd-all")
         else if (t === "r" || t === "R") cz.refresh()
-        else if (t === "p") { if (!cz.busy) cz.run("pull") }
+        else if (t === "p") cz.run("pull")
+        else if (t === "u") { if (cz.busy) cz.refused(); else cz.undo() }
         else if (t === "c") commitInput.forceActiveFocus()
         else if (t === "L") cz.openLazygit()
         else if (t === "b") cz.openBackups()
+      }
+
+      // ? : every key, over the panel; any key or click closes it.
+      Rectangle {
+        anchors.fill: parent
+        z: 40
+        visible: root.helpOpen
+        color: Util.alpha(Commons.Color.background, 0.85)
+
+        MouseArea { anchors.fill: parent; onClicked: root.helpOpen = false }
+
+        Column {
+          anchors.centerIn: parent
+          width: Math.min(parent.width - Style.space(32), Style.space(460))
+          spacing: Style.space(10)
+
+          PanelSectionHeader {
+            text: strings.t("help.title")
+            foreground: root.foreground
+            fontFamily: root.fontFamily
+          }
+
+          GridLayout {
+            width: parent.width
+            columns: 2
+            columnSpacing: Style.space(16)
+            rowSpacing: Style.space(4)
+
+            Repeater {
+              model: root.helpRows.length * 2
+              Text {
+                required property int index
+                readonly property bool isKey: index % 2 === 0
+                textFormat: Text.PlainText
+                text: root.helpRows[Math.floor(index / 2)][isKey ? 0 : 1]
+                color: isKey ? root.accent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.bold: isKey
+                Layout.fillWidth: !isKey
+                wrapMode: Text.WordWrap
+              }
+            }
+          }
+        }
       }
 
       ConfirmDialog {
@@ -321,7 +578,7 @@ Panel {
             id: hero
             width: parent.width
             title: "Pantoufles"
-            meta: root.heroMeta()
+            meta: root.heroLine()
             foreground: root.foreground
             fontFamily: root.fontFamily
             iconOpacity: cz.count > 0 ? 1.0 : 0.6
@@ -372,17 +629,26 @@ Panel {
             }
           }
 
-          // Running action / last result / error.
-          Text {
-            textFormat: Text.PlainText
-            readonly property string body: root.resultText() !== "" ? root.resultText() : cz.lastError
-            visible: body !== ""
+          // A thin moving line while chezmoi status runs, so stale content
+          // never passes for fresh. Its room is kept, so nothing jumps.
+          Item {
             width: parent.width
-            text: body
-            color: cz.busy ? root.dim : ((cz.lastResult && !cz.lastResult.ok) || (!cz.lastResult && cz.lastError !== "") ? root.urgent : root.addColor)
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.bodySmall
-            wrapMode: Text.WordWrap
+            height: 2
+            clip: true
+            opacity: cz.refreshing ? 1 : 0
+            Behavior on opacity { NumberAnimation { duration: Style.duration(cz.refreshing ? 180 : 120) } }
+            Rectangle {
+              id: refreshSweep
+              width: parent.width * 0.3
+              height: parent.height
+              radius: 1
+              color: Util.alpha(root.accent, 0.8)
+              NumberAnimation on x {
+                running: cz.refreshing && !Style.reduceMotion
+                from: -refreshSweep.width; to: refreshSweep.parent.width
+                duration: Style.duration(1100); loops: Animation.Infinite
+              }
+            }
           }
 
           // Bulk actions, for when you're sure.
@@ -391,28 +657,28 @@ Panel {
             width: parent.width
             spacing: Style.space(8)
 
-            Button {
+            ActionButton {
               Layout.fillWidth: true
-              iconText: "󰕒"
+              Layout.preferredWidth: 1
+              verb: "readd-all"
+              idleIcon: "󰕒"
               text: strings.t("bulk.readdAll")
-              tooltipText: strings.t("bulk.readdAllTip")
-              bordered: true
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              enabled: !cz.busy
-              onClicked: root.askConfirm("readd-all")
+              tip: strings.t("bulk.readdAllTip")
+              available: cz.keepCount > 0 && root.filterText === ""
+              reason: root.filterText !== "" ? strings.t("why.filtered") : strings.t("why.readdAll")
+              onActivated: root.askConfirm("readd-all")
             }
 
-            Button {
+            ActionButton {
               Layout.fillWidth: true
-              iconText: "󰇚"
+              Layout.preferredWidth: 1
+              verb: "apply-all"
+              idleIcon: "󰇚"
               text: strings.t("bulk.applyAll")
-              tooltipText: strings.t("bulk.applyAllTip")
-              bordered: true
-              foreground: root.foreground
-              fontFamily: root.fontFamily
-              enabled: !cz.busy
-              onClicked: root.askConfirm("apply-all")
+              tip: strings.t("bulk.applyAllTip")
+              available: cz.applyCount > 0 && root.filterText === ""
+              reason: root.filterText !== "" ? strings.t("why.filtered") : strings.t("why.applyAll")
+              onActivated: root.askConfirm("apply-all")
             }
           }
         }
@@ -460,12 +726,14 @@ Panel {
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
               }
+              // And the repo: anything left to commit, pull or push?
               Text {
                 textFormat: Text.PlainText
                 visible: cz.installed
                 anchors.horizontalCenter: parent.horizontalCenter
-                text: strings.t("empty.detail")
-                color: root.dim
+                text: root.cleanDetail()
+                color: cz.gitDirty > 0 || cz.behind > 0 || cz.ahead > 0 || cz.pushAhead > 0 || cz.gitOperation !== ""
+                  ? root.accent : root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
               }
@@ -502,6 +770,54 @@ Panel {
                 }
               }
 
+              // / : narrow the list by path. Esc clears it, Enter or ↓ goes
+              // back to the list.
+              RowLayout {
+                visible: root.filterActive || root.filterText !== ""
+                width: parent.width
+                spacing: Style.space(8)
+
+                SafeTextField {
+                  id: filterInput
+                  Layout.fillWidth: true
+                  maximumLength: 200
+                  foreground: root.foreground
+                  placeholderText: strings.t("filter.placeholder")
+                  text: root.filterText
+                  onTextChanged: root.filterText = text
+                  Keys.onPressed: function(event) {
+                    if (event.key === Qt.Key_Escape) {
+                      root.clearFilter()
+                      event.accepted = true
+                    } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Down) {
+                      keyCatcher.forceActiveFocus()
+                      root.cursorActive = true
+                      root.setCursor(0)
+                      event.accepted = true
+                    }
+                  }
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  text: strings.t("filter.count").arg(Commons.I18n.formatNumber(root.files.length)).arg(Commons.I18n.formatNumber(cz.files.length))
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                visible: root.filterText !== "" && root.files.length === 0
+                width: parent.width
+                text: strings.t("filter.none").arg(root.filterText)
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideMiddle
+              }
+
               Column {
                 id: fileColumn
                 width: parent.width
@@ -509,12 +825,55 @@ Panel {
 
                 Repeater {
                   model: root.files
-                  FileRow {
+                  // A folder heading above the first file of each folder
+                  // (when the list is grouped), then the file.
+                  Column {
+                    id: fileSlot
                     required property var modelData
                     required property int index
+                    readonly property int rowIndex: index
+                    readonly property string dir: Model.splitPath(modelData.path).dir
+                    readonly property bool startsGroup: root.arranged.grouped
+                      && (index === 0 || Model.splitPath(root.files[index - 1].path).dir !== dir)
                     width: fileColumn.width
-                    file: modelData
-                    rowIndex: index
+                    spacing: Style.space(4)
+                    topPadding: startsGroup && index > 0 ? Style.space(6) : 0
+
+                    RowLayout {
+                      visible: fileSlot.startsGroup
+                      width: parent.width
+                      spacing: Style.space(6)
+                      Text {
+                        text: "󰉋"
+                        color: root.dim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                      }
+                      Text {
+                        textFormat: Text.PlainText
+                        Layout.fillWidth: true
+                        text: "~/" + fileSlot.dir
+                        color: root.dim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                        elide: Text.ElideMiddle
+                      }
+                      Text {
+                        textFormat: Text.PlainText
+                        text: Commons.I18n.formatNumber(root.arranged.counts[fileSlot.dir] || 0)
+                        color: root.dim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                      }
+                    }
+
+                    FileRow {
+                      width: fileSlot.width
+                      file: fileSlot.modelData
+                      rowIndex: fileSlot.index
+                      showDir: !root.arranged.grouped
+                    }
                   }
                 }
               }
@@ -665,25 +1024,25 @@ Panel {
                 width: parent.width
                 spacing: Style.space(8)
 
-                Button {
+                ActionButton {
                   Layout.fillWidth: true
-                  iconText: "󰓂"
+                  Layout.preferredWidth: 1
+                  verb: "pull"
+                  idleIcon: "󰓂"
                   text: strings.t("action.pull")
-                  bordered: true
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  enabled: !cz.busy && !!cz.git && String(cz.git.upstream || "") !== ""
-                  onClicked: cz.run("pull")
+                  available: !!cz.git && String(cz.git.upstream || "") !== ""
+                  reason: strings.t("why.pull")
+                  onActivated: cz.run("pull")
                 }
-                Button {
+                ActionButton {
                   Layout.fillWidth: true
-                  iconText: "󰜘"
+                  Layout.preferredWidth: 1
+                  verb: "commit-push"
+                  idleIcon: "󰜘"
                   text: strings.t("action.commit-push")
-                  bordered: true
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  enabled: !cz.busy && (cz.gitDirty > 0 || (cz.canPush && cz.pushAhead > 0))
-                  onClicked: root.commitPush()
+                  available: cz.gitDirty > 0 || (cz.canPush && cz.pushAhead > 0)
+                  reason: strings.t("why.commitPush")
+                  onActivated: root.commitPush()
                 }
               }
             }
@@ -692,24 +1051,229 @@ Panel {
 
         Item { Layout.fillWidth: true; implicitHeight: Style.space(10) }
 
-        // ------------------------------------------------ key hints
-        Text {
-          id: footer
+        // ------------------------------------------------ status / key hints
+        // Always on screen, whatever the scroll: what is running (and for
+        // how long), what just happened, or what failed. With nothing to
+        // say, the key hints.
+        Item {
+          id: statusArea
           Layout.fillWidth: true
-          textFormat: Text.PlainText
-          text: strings.t("footer.keys")
-          color: root.dim
-          opacity: 0.8
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
-          horizontalAlignment: Text.AlignHCenter
+          readonly property var info: root.statusInfo()
+          // Kept while the box fades out, so its text doesn't blank first.
+          property var shown: null
+          onInfoChanged: if (info) shown = info
+          Component.onCompleted: shown = info
+          readonly property string tone: shown ? shown.tone : ""
+          readonly property color tint: tone === "busy" || tone === "wait" || tone === "info" ? root.accent
+            : (tone === "ok" ? root.addColor : root.urgent)
+          implicitHeight: Math.max(footer.implicitHeight, info ? statusBox.implicitHeight : 0)
+
+          Text {
+            id: footer
+            width: parent.width
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: strings.t("footer.keys")
+            color: root.dim
+            opacity: statusArea.info ? 0 : 0.8
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
+          }
+
+          Rectangle {
+            id: statusBox
+            width: parent.width
+            anchors.verticalCenter: parent.verticalCenter
+            implicitHeight: statusRow.implicitHeight + Style.space(8)
+            radius: Style.cornerRadius
+            color: Util.alpha(statusArea.tint, 0.10)
+            border.width: 1
+            border.color: Util.alpha(statusArea.tint, 0.35)
+            opacity: statusArea.info ? 1 : 0
+            visible: opacity > 0
+            Behavior on opacity { NumberAnimation { duration: Style.duration(statusArea.info ? 180 : 120); easing.type: Easing.OutCubic } }
+            transform: Translate { id: nudge }
+
+            RowLayout {
+              id: statusRow
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(4)
+              spacing: Style.space(8)
+
+              Text {
+                id: statusIcon
+                textFormat: Text.PlainText
+                text: statusArea.tone === "busy" ? "󰝲" : (statusArea.tone === "wait" ? "󰆍"
+                  : (statusArea.tone === "ok" ? "󰗠" : (statusArea.tone === "info" ? "󰋽" : "󰀨")))
+                color: statusArea.tint
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.icon
+                Layout.alignment: Qt.AlignVCenter
+                RotationAnimation on rotation {
+                  running: statusArea.tone === "busy" && !Style.reduceMotion
+                  from: 0; to: 360; duration: Style.duration(900); loops: Animation.Infinite
+                  // The result icon that replaces the spinner stands upright.
+                  onRunningChanged: if (!running) statusIcon.rotation = 0
+                }
+              }
+
+              ColumnLayout {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignVCenter
+                Layout.topMargin: Style.space(4)
+                Layout.bottomMargin: Style.space(4)
+                spacing: Style.space(2)
+
+                Text {
+                  textFormat: Text.PlainText
+                  Layout.fillWidth: true
+                  text: statusArea.shown ? statusArea.shown.text : ""
+                  color: statusArea.tone === "busy" || statusArea.tone === "wait" ? root.foreground : statusArea.tint
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: statusArea.tone === "busy" ? Text.NoWrap : Text.WordWrap
+                  elide: Text.ElideMiddle
+                  maximumLineCount: 4
+                }
+
+                // Where a long action is: "2/4 · Pushing to origin/main".
+                Text {
+                  textFormat: Text.PlainText
+                  Layout.fillWidth: true
+                  visible: text !== ""
+                  text: statusArea.tone === "busy" && statusArea.shown && statusArea.shown.detail ? statusArea.shown.detail : ""
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+              }
+
+              // Proof that a long action is still going.
+              Text {
+                textFormat: Text.PlainText
+                visible: statusArea.tone === "busy" && cz.elapsed >= 3
+                text: strings.t("status.elapsed").arg(Commons.I18n.formatNumber(cz.elapsed))
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.features: { "tnum": 1 }
+                Layout.alignment: Qt.AlignVCenter
+              }
+
+              Button {
+                visible: statusArea.tone === "error" && !!statusArea.shown && statusArea.shown.retry === true
+                iconText: "󰑓"
+                text: strings.t("status.retry")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                Layout.alignment: Qt.AlignVCenter
+                onClicked: root.retry()
+              }
+
+              // Puts back what the last action changed, from its backup.
+              Button {
+                visible: statusArea.tone === "ok" && cz.undoToken !== "" && !cz.busy
+                iconText: "󰕌"
+                text: strings.t("status.undo")
+                tooltipText: strings.t("status.undoTip")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                Layout.alignment: Qt.AlignVCenter
+                onClicked: cz.undo()
+              }
+
+              // Brings the Merge/Edit terminal back to the front.
+              Button {
+                visible: statusArea.tone === "wait"
+                iconText: "󰆍"
+                text: strings.t("status.show")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                fontSize: Style.font.bodySmall
+                Layout.alignment: Qt.AlignVCenter
+                onClicked: cz.showTerminal()
+              }
+
+              PanelActionButton {
+                visible: statusArea.tone === "ok" || statusArea.tone === "info" || (statusArea.tone === "error" && !!cz.lastResult)
+                iconText: "󰅖"
+                tooltipText: strings.t("status.dismiss")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                Layout.alignment: Qt.AlignVCenter
+                onClicked: cz.dismissResult()
+              }
+            }
+
+            // A key or click that came while another action runs: a small
+            // shake says "wait for this one".
+            SequentialAnimation {
+              id: shake
+              NumberAnimation { target: nudge; property: "x"; to: 5; duration: Style.duration(50); easing.type: Easing.OutCubic }
+              NumberAnimation { target: nudge; property: "x"; to: -5; duration: Style.duration(70); easing.type: Easing.OutCubic }
+              NumberAnimation { target: nudge; property: "x"; to: 3; duration: Style.duration(60); easing.type: Easing.OutCubic }
+              NumberAnimation { target: nudge; property: "x"; to: 0; duration: Style.duration(60); easing.type: Easing.OutCubic }
+            }
+
+            Connections {
+              target: cz
+              function onRefused() { shake.restart() }
+            }
+          }
         }
       }
     }
   }
 
   // ================================================================ rows
+
+  // A button for one helper action. While that action runs, its icon turns
+  // into a spinner and it stays lit; while another one runs, or when there
+  // is nothing for it to do, it fades back. It stays clickable while busy so
+  // a click is answered (the status bar shakes) instead of ignored.
+  //
+  // With nothing to do it stays hoverable, so its tooltip can say why
+  // (`reason`), and a click does nothing: handlers use `activated`.
+  component ActionButton: Button {
+    id: actionButton
+    property string verb: ""
+    property string target: ""
+    property string idleIcon: ""
+    property bool available: true
+    property string reason: ""
+    property string tip: ""
+    signal activated()
+    readonly property bool working: cz.busy && cz.runningAction === verb
+      && (!root.isFileVerb(verb) || cz.runningTarget === target)
+    // Its Merge/Edit terminal is open.
+    readonly property bool waiting: !!cz.terminal && cz.terminal.verb === verb && cz.terminal.path === target
+
+    iconText: working ? "󰝲" : (waiting ? "󰆍" : idleIcon)
+    iconSpinning: working
+    active: working || waiting
+    bordered: true
+    foreground: root.foreground
+    fontFamily: root.fontFamily
+    tooltipText: !available && reason !== "" ? reason : tip
+    onClicked: if (available) actionButton.activated()
+    onHovered: function(isHovered) {
+      if (verb !== "readd" && verb !== "apply") return
+      if (isHovered) { root.previewVerb = verb; root.previewPath = target }
+      else if (root.previewVerb === verb && root.previewPath === target) { root.previewVerb = ""; root.previewPath = "" }
+    }
+    opacity: working ? 1 : (!available ? 0.4 : (cz.busy ? 0.55 : 1))
+    Behavior on opacity { NumberAnimation { duration: Style.duration(150); easing.type: Easing.OutCubic } }
+  }
 
   component Badge: Rectangle {
     property string label: ""
@@ -735,8 +1299,10 @@ Panel {
     id: row
     property var file: null
     property int rowIndex: 0
+    property bool showDir: true
     readonly property bool isOpen: file && root.openPath === file.path
     readonly property bool isBusy: file && cz.busy && cz.runningTarget === file.path
+    readonly property bool inTerminal: !!file && !!cz.terminal && cz.terminal.path === file.path
     readonly property var parts: Model.splitPath(file ? file.path : "")
     readonly property color kindColor: !file ? root.foreground
       : (file.kind === "missing" ? root.addColor : (file.kind === "removed" ? root.delColor : root.accent))
@@ -776,7 +1342,7 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
-            text: row.isBusy ? "󰔟" : Model.statusGlyph(row.file ? row.file.kind : "")
+            text: row.isBusy ? "󰝲" : (row.inTerminal ? "󰆍" : Model.statusGlyph(row.file ? row.file.kind : ""))
             color: row.kindColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.icon
@@ -786,6 +1352,7 @@ Panel {
 
           Text {
             textFormat: Text.PlainText
+            visible: row.showDir
             text: Model.shortDir(row.parts.dir, 44)
             color: root.dim
             font.family: root.fontFamily
@@ -803,7 +1370,7 @@ Panel {
             elide: Text.ElideRight
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignVCenter
-            Layout.leftMargin: -Style.space(8)
+            Layout.leftMargin: row.showDir ? -Style.space(8) : 0
           }
 
           Badge { visible: row.file && row.file.template; label: "tmpl"; tint: root.accent }
@@ -877,6 +1444,12 @@ Panel {
             Rectangle {
               id: diffLine
               required property var modelData
+              // Hovering Keep mine strikes chezmoi's lines (−), Take
+              // chezmoi's strikes this machine's (+): what the click drops.
+              readonly property bool losing: !!row.file && root.previewPath === row.file.path
+                && ((root.previewVerb === "readd" && modelData.t === "d") || (root.previewVerb === "apply" && modelData.t === "a"))
+              opacity: losing ? 0.35 : 1
+              Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
               width: diffColumn.width
               implicitHeight: lineText.implicitHeight + Style.space(modelData.t === "h" ? 6 : 1)
               radius: 2
@@ -909,6 +1482,7 @@ Panel {
                 opacity: diffLine.modelData.t === "h" ? 0.75 : 1
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
+                font.strikeout: diffLine.losing
                 wrapMode: Text.WrapAnywhere
               }
             }
@@ -967,18 +1541,17 @@ Panel {
 
         Repeater {
           model: row.isOpen ? Model.actionsFor(row.file) : []
-          Button {
+          ActionButton {
             required property string modelData
-            iconText: modelData === "readd" ? "󰕒" : (modelData === "apply" ? (row.file.kind === "removed" ? "󰆴" : "󰇚")
+            verb: modelData
+            target: row.file ? row.file.path : ""
+            idleIcon: modelData === "readd" ? "󰕒" : (modelData === "apply" ? (row.file.kind === "removed" ? "󰆴" : "󰇚")
               : (modelData === "merge" ? "" : (modelData === "forget" ? "󰛌" : "󰏫")))
             text: strings.t("file." + modelData + (modelData === "apply" && row.file.kind !== "modified" ? "." + row.file.kind : "")) + "  " + strings.t("key." + modelData)
-            tooltipText: strings.t("file." + modelData + "Tip")
+            tip: strings.t("file." + modelData + "Tip")
             bordered: true
             selected: modelData === "readd" || (modelData === "apply" && !Model.canDo(row.file, "readd"))
-            foreground: root.foreground
-            fontFamily: root.fontFamily
-            enabled: !cz.busy
-            onClicked: root.fileAction(modelData, row.file)
+            onActivated: root.fileAction(modelData, row.file)
           }
         }
       }

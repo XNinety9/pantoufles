@@ -36,11 +36,52 @@ test("the command reads at most one byte past the cap", () => {
   try {
     writeFileSync(join(dir, "wl-paste"), "#!/bin/sh\nhead -c 1048576 /dev/zero | tr '\\0' a\n", { mode: 0o755 });
     const [, , script, ...args] = P.command(16, false);
-    var out = execFileSync("sh", ["-c", script, ...args], { env: { ...process.env, PATH: dir + ":" + process.env.PATH } });
+    var status = 0, out;
+    try {
+      out = execFileSync("sh", ["-c", script, ...args], { env: { ...process.env, PATH: dir + ":" + process.env.PATH } });
+    } catch (e) { status = e.status; out = e.stdout; }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
   assert.equal(out.length, 17);
+  assert.notEqual(status, 0);   // head stopped wl-paste: dropped either way
+});
+
+// Runs the real paste script with a stand-in `wl-paste` whose body is `body`.
+function runPaste(body, limit = 64) {
+  const dir = mkdtempSync(join(tmpdir(), "paste-test-"));
+  try {
+    writeFileSync(join(dir, "wl-paste"), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
+    const [, , script, ...args] = P.command(limit, false);
+    let status = 0, out;
+    try {
+      out = execFileSync("sh", ["-c", script, ...args], { env: { ...process.env, PATH: dir + ":" + process.env.PATH } });
+    } catch (e) { status = e.status; out = e.stdout; }
+    return { status, out: out.toString() };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("the script exits with wl-paste's status, not head's", () => {
+  assert.deepEqual(runPaste("printf 'Fix: ABC'"), { status: 0, out: "Fix: ABC" });
+  assert.equal(runPaste("printf partial; exit 3").status, 3);
+  assert.notEqual(runPaste("exit 1").status, 0);                  // empty clipboard
+});
+
+test("a read that times out exits non-zero, so its prefix is not used", () => {
+  const r = runPaste("printf part; sleep 5");
+  assert.equal(r.out, "part");
+  assert.equal(r.status, 124);
+  assert.equal(P.accept(r.status, 0, r.out, 64), null);
+});
+
+test("only a clean exit is accepted", () => {
+  assert.equal(P.accept(0, 0, "abc\n", 64), "abc");
+  assert.equal(P.accept(0, undefined, "abc", 64), "abc");
+  assert.equal(P.accept(1, 0, "abc", 64), null);
+  assert.equal(P.accept(0, 1, "abc", 64), null);                  // crashed or killed
+  assert.equal(P.accept(0, 0, "a".repeat(65), 64), null);         // over the cap
 });
 
 test("an offer over the cap is dropped whole", () => {
@@ -54,6 +95,9 @@ test("pasted text is made single-line and plain", () => {
   assert.equal(P.clean("key123\n", 64), "key123");
   assert.equal(P.clean("\r\nfix: a\r\nb\tc\n", 64), "fix: a b c");
   assert.equal(P.clean("a\u0000b\u001bc\u007fd", 64), "abcd");
-  assert.equal(P.clean("<b>x</b>", 64), "<b>x</b>");       // plain text, left as typed
+  assert.equal(P.clean("<b>x</b>", 64), "<b>x</b>");
+  // Only C0 controls and DEL go: letters and punctuation stay.
+  assert.equal(P.clean("Fix: ABC @[\\]^_`{}~ xyz", 64), "Fix: ABC @[\\]^_`{}~ xyz");
+  for (let c = 0x20; c < 0x7f; c++) assert.equal(P.clean(String.fromCharCode(c), 4), String.fromCharCode(c));       // plain text, left as typed
   assert.equal(P.clean(undefined, 64), "");
 });

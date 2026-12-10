@@ -52,6 +52,9 @@ Ui.TextField {
     id: pasteProcess
     running: false
     stdout: StdioCollector { id: pasteOut; waitForEnd: true }
-    onExited: field.insertPasted(Paste.clean(pasteOut.text, Paste.byteLimit(field.maximumLength)))
+    // Only a clean exit: a failed or timed-out read leaves a prefix.
+    onExited: function(exitCode, exitStatus) {
+      field.insertPasted(Paste.accept(exitCode, exitStatus, pasteOut.text, Paste.byteLimit(field.maximumLength)))
+    }
   }
 }

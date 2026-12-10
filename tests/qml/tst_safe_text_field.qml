@@ -20,7 +20,7 @@ Item {
   }
   TestCase {
     name: "SafeTextField"; when: windowShown
-    function init() { f.text = ""; f.edits = 0; FakeClip.runs = 0; FakeClip.text = "" }
+    function init() { f.text = ""; f.edits = 0; FakeClip.runs = 0; FakeClip.text = ""; FakeClip.exitCode = 0 }
     function test_ctrl_v_goes_through_wl_paste_not_qt() {
       src.text = "NATIVE"; src.selectAll(); src.copy()
       FakeClip.text = "abc\n"
@@ -46,6 +46,23 @@ Item {
       FakeClip.text = "0123456789ABCDEF"
       keyClick(Qt.Key_V, Qt.ControlModifier)
       tryCompare(f, "text", "0123456789")
+    }
+    function test_failed_or_timed_out_read_inserts_nothing() {
+      f.forceActiveFocus()
+      FakeClip.text = "part"; FakeClip.exitCode = 124       // timeout
+      keyClick(Qt.Key_V, Qt.ControlModifier)
+      tryCompare(FakeClip, "runs", 1); wait(20)
+      compare(f.text, "")
+      FakeClip.exitCode = 0
+      keyClick(Qt.Key_V, Qt.ControlModifier)
+      tryCompare(f, "text", "part")
+    }
+    function test_upper_case_and_punctuation_survive() {
+      f.maximumLength = 40; f.forceActiveFocus()
+      FakeClip.text = "Fix: ABC @[\\]^_`{}~ xyz"
+      keyClick(Qt.Key_V, Qt.ControlModifier)
+      tryCompare(f, "text", "Fix: ABC @[\\]^_`{}~ xyz")
+      f.maximumLength = 10
     }
     function test_middle_click_uses_primary() {
       FakeClip.text = "prim"

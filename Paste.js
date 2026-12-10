@@ -18,14 +18,26 @@ function byteLimit(maximumLength) {
 
 // argv for the paste process. The numbers travel as positional parameters,
 // never spliced into the script; one byte past `limit` tells an offer that was
-// too long from one that fit exactly.
+// too long from one that fit exactly. A pipeline's status is its last
+// command's, so wl-paste's own status comes back through fd 3 and becomes the
+// script's: an offer that failed or timed out (124) exits non-zero, and the
+// prefix head already printed is not used (see accept()).
 function command(limit, primary) {
   var n = Math.floor(Number(limit))
   if (!(n > 0)) n = 1
   var paste = primary ? "wl-paste --primary" : "wl-paste"
   return ["sh", "-c",
-    "timeout \"$1\" " + paste + " --no-newline --type text 2>/dev/null | head -c \"$2\"",
+    "exec 4>&1; " +
+    "s=$( { { timeout \"$1\" " + paste + " --no-newline --type text 2>/dev/null; echo \"$?\" >&3; } " +
+    "| head -c \"$2\" >&4; } 3>&1 ); exit \"${s:-1}\"",
     "sh", String(TIMEOUT_SEC), String(n + 1)]
+}
+
+// The text to insert from a finished paste process, or null: output from a
+// run that failed, timed out or was killed is only a prefix of the offer.
+function accept(exitCode, exitStatus, raw, limit) {
+  if (exitCode !== 0 || (exitStatus !== undefined && exitStatus !== 0)) return null
+  return clean(raw, limit)
 }
 
 function utf8Length(s) {
@@ -53,5 +65,5 @@ function clean(raw, limit) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { TIMEOUT_SEC: TIMEOUT_SEC, MAX_CHARS: MAX_CHARS, byteLimit: byteLimit, command: command, utf8Length: utf8Length, clean: clean }
+  module.exports = { TIMEOUT_SEC: TIMEOUT_SEC, MAX_CHARS: MAX_CHARS, byteLimit: byteLimit, command: command, accept: accept, utf8Length: utf8Length, clean: clean }
 }

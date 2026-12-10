@@ -1101,7 +1101,9 @@ def open_backups():
 # exactly what the action left: anything changed since (an edit, a pull)
 # refuses the whole undo. What it overwrites is backed up first, each file
 # is written beside its target and renamed over it, and no link is
-# followed on the way. Directories are out of scope: an action that would
+# followed on the way. Right before each replacement the target must still
+# be the very entry that was checked (inode, size, mtime, ctime): a write
+# meanwhile (an editor, a sync) stops the undo there. Directories are out of scope: an action that would
 # touch one gets no journal, and its backup set is restored by hand.
 
 _undo_token = ""
@@ -1254,24 +1256,68 @@ def open_parent(root, rel):
     return fd
 
 
-def restore_entry(root, rel, before, copy_fd):
+def identity(st):
+    """What changes whenever an entry is replaced, written, chmod'ed or
+    renamed: compared just before undo replaces it."""
+    if st is None:
+        return None
+    return [st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def lstat_or_none(path, dir_fd=None):
+    try:
+        return os.lstat(path, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+
+
+def checked_state(root, rel):
+    """(state with digest, identity) of root/rel, or (None, None) when it
+    changed while it was read."""
+    path = os.path.join(root, rel)
+    first = identity(lstat_or_none(path))
+    state = entry_state(root, rel, digest=True)
+    if state is None or identity(lstat_or_none(path)) != first:
+        return None, None
+    return state, first
+
+
+def restore_entry(root, rel, before, copy_fd, checked):
     """Put `before` back at root/rel: the copy under copy_fd for a file or
-    link (written beside the target, then renamed over it), or nothing."""
+    link (written beside the target, then renamed over it), or nothing.
+    `checked` is the identity the target had when undo checked it; if it
+    has any other right before the replacement, nothing is replaced."""
     name = rel.split("/")[-1]
     pfd = open_parent(root, rel)
     tmp = (".pantoufles-undo-%d-%s" % (os.getpid(), name))[:200]
     made = False  # only a temp file this call created is ever removed
+    changed = RuntimeError("%s changed during the undo — stopped before replacing it" % clip(rel, 80))
+
+    def put_in_place():
+        nonlocal made
+        if checked is None:
+            # It was absent: link, which never replaces what has appeared since.
+            try:
+                os.link(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd, follow_symlinks=False)
+            except FileExistsError:
+                raise changed
+            os.unlink(tmp, dir_fd=pfd)
+        else:
+            if identity(lstat_or_none(name, dir_fd=pfd)) != checked:
+                raise changed
+            os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
+        made = False
+
     try:
         if before["type"] == "absent":
-            try:
+            if checked is not None:
+                if identity(lstat_or_none(name, dir_fd=pfd)) != checked:
+                    raise changed
                 os.unlink(name, dir_fd=pfd)
-            except FileNotFoundError:
-                pass
         elif before["type"] == "link":
             os.symlink(os.readlink(rel, dir_fd=copy_fd), tmp, dir_fd=pfd)
             made = True
-            os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
-            made = False
+            put_in_place()
         else:
             sfd = os.open(rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=copy_fd)
             try:
@@ -1294,8 +1340,7 @@ def restore_entry(root, rel, before, copy_fd):
                     os.close(ofd)
             finally:
                 os.close(sfd)
-            os.rename(tmp, name, src_dir_fd=pfd, dst_dir_fd=pfd)
-            made = False
+            put_in_place()
         os.fsync(pfd)
     finally:
         if made:
@@ -1342,10 +1387,12 @@ def undo(stamp):
                     raise RuntimeError("the chezmoi source moved — undo refused")
                 prefix = SOURCE_BACKUP
             entries = data["entries"]
+            checked = {}
             for e in entries:
-                if not parents_are_dirs(root, e["rel"]) or not same_state(
-                        entry_state(root, e["rel"], digest=True), e["after"]):
+                state, ident = checked_state(root, e["rel"]) if parents_are_dirs(root, e["rel"]) else (None, None)
+                if not same_state(state, e["after"]):
                     raise RuntimeError("%s changed since — undo refused, nothing touched" % clip(e["rel"], 80))
+                checked[e["rel"]] = ident
             rels = [e["rel"] for e in entries]
             progress("backup", len(rels))
             if data["base"] == "home":
@@ -1358,7 +1405,7 @@ def undo(stamp):
                 done = 0
                 try:
                     for e in entries:
-                        restore_entry(root, e["rel"], e["before"], cfd)
+                        restore_entry(root, e["rel"], e["before"], cfd, checked[e["rel"]])
                         done += 1
                 except (OSError, RuntimeError) as err:
                     raise RuntimeError("undo stopped after %d of %d file(s): %s — what it replaced is in the "

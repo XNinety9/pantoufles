@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "x99.pantoufles",
   "name": "Pantoufles",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": "XNinety9",
   "license": "WTFPL",
   "description": "Review chezmoi drift from the Omarchy bar: a colored diff per file, keep your local version or take chezmoi's one file at a time or all at once, then commit and push the dotfiles repo.",

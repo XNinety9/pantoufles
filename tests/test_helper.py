@@ -320,6 +320,73 @@ class UndoTest(StubCase):
         self.assertTrue(r["ok"], r)
         self.assertNotIn("undo", r)
 
+    def undo_in_process(self, stamp, during_backup):
+        """undo(stamp) in this process, with `during_backup` run right after
+        undo has checked every target and backed it up."""
+        h = load_helper()
+        h.HOME = self.home
+        h.STATE_BASE = os.path.join(self.home, ".local", "state")
+        h.require_idle_repo = lambda: None
+        real_backup = h.backup
+
+        def racing_backup(*a, **k):
+            r = real_backup(*a, **k)
+            during_backup()
+            return r
+        h.backup = racing_backup
+        return h.undo(stamp)
+
+    def test_undo_stops_if_a_file_is_written_during_its_backup(self):
+        path = os.path.join(self.home, ".config", "app.conf")
+        r = self.act("apply", ".config/app.conf")
+
+        def edit():
+            with open(path, "w") as f:
+                f.write("newer, from an editor\n")
+        with self.assertRaisesRegex(RuntimeError, "changed during the undo"):
+            self.undo_in_process(r["undo"], edit)
+        self.assertEqual(self.read(path), "newer, from an editor\n")
+        self.assertEqual(os.listdir(os.path.dirname(path)), ["app.conf"])   # no temp left
+        # Not marked undone: the set stays usable.
+        sdir = os.path.join(self.home, ".local", "state", "x99.pantoufles", "backups", r["undo"])
+        self.assertFalse(os.path.lexists(os.path.join(sdir, "undone")))
+
+    def test_undo_stops_if_a_file_is_replaced_by_the_same_content(self):
+        # Content alone isn't the check: another entry with equal bytes
+        # (a sync tool's rename) also stops it.
+        path = os.path.join(self.home, ".config", "app.conf")
+        r = self.act("apply", ".config/app.conf")
+
+        def swap():
+            tmp = path + ".sync"
+            with open(path) as f, open(tmp, "w") as g:
+                g.write(f.read())
+            os.rename(tmp, path)
+        with self.assertRaisesRegex(RuntimeError, "changed during the undo"):
+            self.undo_in_process(r["undo"], swap)
+        self.assertEqual(self.read(path), "chezmoi content\n")
+
+    def test_undo_never_replaces_a_file_that_appeared_during_it(self):
+        # forget removed the file; something writes it again meanwhile.
+        path = os.path.join(self.home, ".config", "new.conf")
+        r = self.act("apply", ".config/new.conf")
+        self.assertTrue(r["ok"], r)
+
+        def recreate():
+            os.unlink(path)
+            with open(path, "w") as f:
+                f.write("recreated\n")
+        with self.assertRaisesRegex(RuntimeError, "changed during the undo"):
+            self.undo_in_process(r["undo"], recreate)
+        self.assertEqual(self.read(path), "recreated\n")
+
+    def test_undo_in_process_succeeds_when_nothing_races(self):
+        path = os.path.join(self.home, ".config", "app.conf")
+        r = self.act("apply", ".config/app.conf")
+        ok, msg = self.undo_in_process(r["undo"], lambda: None)
+        self.assertTrue(ok)
+        self.assertEqual(self.read(path), "local content\n")
+
     def test_undo_rejects_bad_set_names_and_missing_journals(self):
         for bad in ["../x", "", "20260101-000000-000000/..", "nope"]:
             self.assertFalse(self.act("undo", bad)["ok"], bad)
